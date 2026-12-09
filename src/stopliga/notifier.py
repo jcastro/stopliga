@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import urllib.error
@@ -22,8 +23,12 @@ DEFAULT_USER_AGENT = "stopliga/0.1.33"
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
     parsed = urlparse(url)
     netloc = parsed.hostname or ""
-    if parsed.port:
-        netloc = f"{netloc}:{parsed.port}"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port:
+        netloc = f"{netloc}:{port}"
     path = parsed.path
     if redact_path:
         # Webhook paths often embed the shared secret (for example Home Assistant webhook ids).
@@ -72,13 +77,12 @@ def _post_json(
     verify_tls: bool,
     ca_file,
     headers: dict[str, str] | None = None,
-    redact_path: bool = False,
 ) -> dict[str, Any] | None:
     body = compact_json_bytes(payload)
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file))
     )
-    safe_url = _safe_notification_url(url, redact_path=redact_path)
+    safe_url = _safe_notification_url(url)
     logger = logging.getLogger("stopliga.notify")
     for attempt in range(1, max(1, retries) + 1):
         request = urllib.request.Request(
@@ -136,6 +140,109 @@ def _post_json(
                 continue
             raise NetworkError(f"Notification request failed for {safe_url}: {exc}") from exc
     return None
+
+
+class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so only the configured endpoint can acknowledge a webhook."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _safe_transport_error(exc: BaseException) -> str:
+    """Describe a transport error without echoing text that may contain the webhook URL."""
+
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        return f"{type(exc).__name__} ({type(reason).__name__})"
+    return type(exc).__name__
+
+
+def _post_webhook(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float,
+    retries: int,
+    verify_tls: bool,
+    ca_file,
+    headers: dict[str, str] | None = None,
+) -> None:
+    """POST a webhook event, acknowledged only by a direct 2xx response."""
+
+    safe_url = _safe_notification_url(url, redact_path=True)
+    logger = logging.getLogger("stopliga.notify")
+    try:
+        urlparse(url).port  # noqa: B018 - raises ValueError on an invalid port
+        body = compact_json_bytes(payload)
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file)),
+            _RejectRedirectHandler(),
+        )
+    except (OSError, ValueError) as exc:
+        raise NetworkError(f"Webhook setup failed for {safe_url}: {_safe_transport_error(exc)}") from None
+
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            request = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": DEFAULT_USER_AGENT,
+                    **(headers or {}),
+                },
+                method="POST",
+            )
+            response = opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if 300 <= exc.code < 400:
+                raise NetworkError(f"Webhook request failed for {safe_url}: HTTP {exc.code} redirect refused") from None
+            if exc.code in {408, 429, 500, 502, 503, 504} and attempt < retries:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "notification_retry",
+                    url=safe_url,
+                    attempt=attempt,
+                    retries=retries,
+                    status=exc.code,
+                )
+                sleep_with_backoff(attempt)
+                continue
+            raise NetworkError(f"Webhook request failed for {safe_url}: HTTP {exc.code}") from None
+        except (ValueError, http.client.InvalidURL) as exc:
+            # A malformed URL or header value can never succeed, and its message may echo the
+            # URL or the bearer token, so fail without retrying and report only the error type.
+            raise NetworkError(f"Webhook request failed for {safe_url}: {_safe_transport_error(exc)}") from None
+        except HTTP_TRANSPORT_ERRORS as exc:
+            error = _safe_transport_error(exc)
+            if attempt < retries:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "notification_retry",
+                    url=safe_url,
+                    attempt=attempt,
+                    retries=retries,
+                    error=error,
+                )
+                sleep_with_backoff(attempt)
+                continue
+            raise NetworkError(f"Webhook request failed for {safe_url}: {error}") from None
+
+        # The webhook contract has no response body: the status alone acknowledges delivery,
+        # so the body is never read and a broken body cannot leave the event pending.
+        status = getattr(response, "status", None)
+        try:
+            response.close()
+        except HTTP_TRANSPORT_ERRORS:
+            pass
+        if not isinstance(status, int) or not 200 <= status < 300:
+            raise NetworkError(f"Webhook request failed for {safe_url}: unexpected HTTP {status}")
+        return
+    raise NetworkError(f"Webhook request failed for {safe_url}")
 
 
 def _gotify_request_config(config: Config) -> ProviderRequestConfig:
@@ -413,7 +520,7 @@ def _send_notification_message(
         try:
             request_config = _webhook_request_config(config)
             headers = {"Authorization": f"Bearer {config.webhook_token}"} if config.webhook_token else None
-            _post_json(
+            _post_webhook(
                 config.webhook_url,
                 _webhook_payload(title, message, event),
                 timeout=request_config.timeout,
@@ -421,7 +528,6 @@ def _send_notification_message(
                 verify_tls=request_config.verify_tls,
                 ca_file=request_config.ca_file,
                 headers=headers,
-                redact_path=True,
             )
             delivered.append("webhook")
             log_event(logger, logging.INFO, "notification_sent", provider="webhook")

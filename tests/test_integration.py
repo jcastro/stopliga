@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +27,7 @@ if str(SRC) not in sys.path:
 from stopliga.models import Config, FeedSnapshot, SyncResult  # noqa: E402
 from stopliga.opnsense import parse_alias_content, sync_opnsense  # noqa: E402
 from stopliga.service import StopLigaService  # noqa: E402
-from stopliga.notifier import _safe_notification_url  # noqa: E402
+from stopliga.notifier import _safe_notification_url, _send_notification_message  # noqa: E402
 from stopliga.errors import (  # noqa: E402
     AuthenticationError,
     DiscoveryError,
@@ -187,6 +188,27 @@ class FakeUniFiHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
             self.state.ntfy_messages.append({"authorization": self.headers.get("Authorization"), **payload})
             self._send_json(200, {"id": f"ntfy-{len(self.state.ntfy_messages)}"})
+            return
+
+        if path.startswith("/webhook-redirect/"):
+            self.state.request_bodies.append((self.path, self._read_json()))
+            # urllib follows a 302 for POST by switching to a bodyless GET.
+            self.send_response(302)
+            self.send_header("Location", "/webhook/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if path.startswith("/webhook-truncated/"):
+            payload = self._read_json()
+            self.state.webhook_messages.append({"authorization": self.headers.get("Authorization"), **payload})
+            # Promise a body that never arrives: reading it would fail after the 2xx.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1024")
+            self.end_headers()
+            self.wfile.write(b'{"partial":')
+            self.close_connection = True
             return
 
         if path.startswith("/webhook/"):
@@ -1708,6 +1730,147 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.assertIn("Block status: INACTIVE -> ACTIVE", message["message"])
             persisted = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertIs(persisted["last_notified_blocked"]["webhook"], True)
+
+    def test_webhook_redirect_is_refused_and_not_acknowledged(self) -> None:
+        state = FakeState(status_payload={"isBlocked": False}, ip_lines=["192.0.2.10"], route=None)
+        with tempfile.TemporaryDirectory() as tmpdir, TestServer(state, https=False) as server:
+            config = self.make_config(
+                state_dir=tmpdir,
+                webhook_url=f"{server.base_url}/webhook-redirect/secret-id",
+                webhook_token="webhook-token",
+            )
+            result = _send_notification_message(
+                config, title="StopLiga", message="test", event={"event": "startup"}, raise_on_failure=False
+            )
+
+            self.assertEqual(result.delivered_providers, ())
+            self.assertIn("webhook", result.failures)
+            self.assertIn("HTTP 302 redirect refused", result.failures["webhook"])
+            self.assertNotIn("secret-id", result.failures["webhook"])
+            # The redirect target, and with it the bearer token, is never contacted.
+            self.assertEqual(state.webhook_messages, [])
+            self.assertFalse(any("/webhook/redirect-target" in entry for entry in state.request_log))
+
+    def test_webhook_direct_2xx_is_acknowledged_without_reading_the_body(self) -> None:
+        state = FakeState(status_payload={"isBlocked": False}, ip_lines=["192.0.2.10"], route=None)
+        with tempfile.TemporaryDirectory() as tmpdir, TestServer(state, https=False) as server:
+            config = self.make_config(
+                state_dir=tmpdir,
+                webhook_url=f"{server.base_url}/webhook-truncated/secret-id",
+            )
+            result = _send_notification_message(config, title="StopLiga", message="test", event={"event": "startup"})
+
+            self.assertEqual(result.delivered_providers, ("webhook",))
+            self.assertEqual(result.failures, {})
+            self.assertEqual(len(state.webhook_messages), 1)
+
+    def test_webhook_transport_failure_keeps_secret_out_of_logs(self) -> None:
+        def fail_with_url_in_message(_opener: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            # Some transport errors echo the full request URL, query included.
+            raise urllib.error.URLError(f"cannot reach {request.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = self.make_config(
+                state_dir=tmpdir,
+                webhook_url="http://127.0.0.1:8123/api/webhook/secret-id?token=secret-query",
+                notification_retries=2,
+            )
+            with (
+                patch("stopliga.notifier.sleep_with_backoff"),
+                patch("urllib.request.OpenerDirector.open", autospec=True, side_effect=fail_with_url_in_message),
+                self.assertLogs("stopliga", level="WARNING") as captured,
+            ):
+                result = _send_notification_message(
+                    config, title="StopLiga", message="test", event={"event": "startup"}, raise_on_failure=False
+                )
+
+        self.assertIn("webhook", result.failures)
+        self.assertIn("http://127.0.0.1:8123/***", result.failures["webhook"])
+        self.assertNotIn("secret", result.failures["webhook"])
+        events = [record.getMessage() for record in captured.records]
+        self.assertIn("notification_retry", events)
+        self.assertIn("notification_provider_failed", events)
+        for record in captured.records:
+            rendered = f"{record.getMessage()} {getattr(record, 'fields', {})}"
+            self.assertNotIn("secret", rendered)
+
+    def test_webhook_invalid_header_value_fails_without_retry_or_leaking_token(self) -> None:
+        state = FakeState(status_payload={"isBlocked": False}, ip_lines=["192.0.2.10"], route=None)
+        with tempfile.TemporaryDirectory() as tmpdir, TestServer(state, https=False) as server:
+            # A two-line token file would otherwise raise ValueError echoing the token.
+            config = self.make_config(
+                state_dir=tmpdir,
+                webhook_url=f"{server.base_url}/webhook/secret-id",
+                webhook_token="secret-token\nsecond-line",
+                notification_retries=3,
+            )
+            with (
+                patch("stopliga.notifier.sleep_with_backoff") as backoff,
+                self.assertLogs("stopliga", level="WARNING") as captured,
+            ):
+                result = _send_notification_message(
+                    config, title="StopLiga", message="test", event={"event": "startup"}, raise_on_failure=False
+                )
+
+            self.assertEqual(result.delivered_providers, ())
+            self.assertIn("ValueError", result.failures["webhook"])
+            self.assertNotIn("secret", result.failures["webhook"])
+            backoff.assert_not_called()
+            self.assertEqual(state.webhook_messages, [])
+            for record in captured.records:
+                rendered = f"{record.getMessage()} {getattr(record, 'fields', {})}"
+                self.assertNotIn("secret", rendered)
+
+    def test_webhook_ca_failure_does_not_block_sync_or_other_providers(self) -> None:
+        for case in ("missing", "invalid"):
+            with self.subTest(ca_file=case):
+                state = FakeState(
+                    status_payload={"isBlocked": True},
+                    ip_lines=["192.0.2.10", "198.51.100.0/24"],
+                    route={
+                        "_id": "route-1",
+                        "name": "LaLiga",
+                        "enabled": False,
+                        "network_id": "vpn-network-1",
+                        "target_devices": [{"client_mac": "aa:bb:cc:dd:ee:01", "type": "CLIENT"}],
+                        "ip_addresses": [{"ip_or_subnet": "203.0.113.0/24", "ip_version": "IPv4"}],
+                    },
+                )
+                with (
+                    tempfile.TemporaryDirectory() as tmpdir,
+                    TestServer(state, https=True) as unifi,
+                    TestServer(state, https=False) as feed,
+                ):
+                    ca_file = Path(tmpdir) / "webhook-ca.pem"
+                    if case == "invalid":
+                        ca_file.write_text("not a certificate\n", encoding="utf-8")
+                    state_path = Path(tmpdir) / "state.json"
+                    state_path.write_text(json.dumps({"last_is_blocked": False}), encoding="utf-8")
+                    config = self.make_config(
+                        state_dir=tmpdir,
+                        port=int(unifi.base_url.rsplit(":", 1)[1]),
+                        status_url=f"{feed.base_url}/feed/status.json",
+                        ip_list_url=f"{feed.base_url}/feed/ip_list.txt",
+                        ntfy_url=f"{feed.base_url}/ntfy",
+                        ntfy_topic="stopliga",
+                        # Local and unreachable: a regression that skipped the CA must not hit real DNS.
+                        webhook_url="https://127.0.0.1:9/api/webhook/secret-id",
+                        webhook_verify_tls=True,
+                        webhook_ca_file=ca_file,
+                    )
+                    with self.assertLogs("stopliga.notify", level="ERROR") as captured:
+                        StopLigaService(config).run_once()
+
+                    failures = [str(getattr(record, "fields", {}).get("error")) for record in captured.records]
+                    self.assertTrue(any("Webhook setup failed" in failure for failure in failures), failures)
+                    self.assertIs(state.route["enabled"], True)
+                    self.assertEqual(len(state.ntfy_messages), 1)
+                    self.assertEqual(state.webhook_messages, [])
+                    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(persisted["status"], "success")
+                    self.assertIs(persisted["last_notified_blocked"]["ntfy"], True)
+                    self.assertNotIn("webhook", persisted["last_notified_blocked"])
+                    self.assertIs(persisted["notification_pending"]["webhook"], True)
 
     def test_telegram_notification_is_sent_for_block_change(self) -> None:
         state = FakeState(

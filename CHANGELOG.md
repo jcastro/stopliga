@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add a generic JSON webhook notification provider (`STOPLIGA_WEBHOOK_URL`, optional bearer `STOPLIGA_WEBHOOK_TOKEN`). It sends structured startup and block-status events, works with every router backend, supports `_FILE` secrets and redacts the URL path in logs.
+- Add a generic JSON webhook notification provider (`STOPLIGA_WEBHOOK_URL`, optional bearer `STOPLIGA_WEBHOOK_TOKEN`). It sends structured startup and block-status events, works with every router backend, supports `_FILE` secrets and redacts the URL path in logs. Delivery is acknowledged only by a direct 2xx status; redirects are refused, and webhook failures, including CA or request setup errors, never stop synchronization or the other providers.
 
 ## 0.1.33 — 2026-11-26
 

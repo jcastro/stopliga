@@ -290,9 +290,12 @@ fields, so automations do not need to parse the message text:
 ```
 
 The startup message uses `"event": "startup"` and carries `route`, `router` and
-`mode` instead of the block fields. Any 2xx response counts as delivered, an
-empty body included. Retries, pending delivery and acknowledgments work as for
-the other providers.
+`mode` instead of the block fields. Only a direct 2xx response counts as
+delivered, an empty body included; the response body is not read. Redirects are
+not followed: a 3xx response fails delivery, so the event and the bearer token
+never reach another endpoint. Retries, pending delivery and acknowledgments work
+as for the other providers, and a webhook failure, including an invalid CA file,
+never stops synchronization or the other providers.
 
 ```dotenv
 STOPLIGA_WEBHOOK_URL=https://homeassistant.example.com/api/webhook/replace-me
@@ -307,6 +310,20 @@ STOPLIGA_WEBHOOK_URL=https://homeassistant.example.com/api/webhook/replace-me
 Webhook URLs often embed their secret in the path, so StopLiga redacts the path
 in logs and errors, and `STOPLIGA_WEBHOOK_URL_FILE` and
 `STOPLIGA_WEBHOOK_TOKEN_FILE` can read both values from files.
+
+#### What the webhook state means
+
+Treat the webhook as an indicator of the **last reported block state**, not as a
+live view of the route:
+
+- The `startup` event is a delivery check. It carries no block state.
+- `block_status_changed` is sent only when the block status changes.
+  `route_enabled` is a snapshot of the route at that moment.
+- With an active schedule, StopLiga can enable or disable the route without a
+  block status change, and no event is sent for that.
+
+A live VPN-route indicator would also need the initial route state and
+route-state events, which this provider does not send.
 
 #### Home Assistant example
 

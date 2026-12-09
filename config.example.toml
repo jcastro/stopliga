@@ -88,3 +88,5 @@ verify_tls = false
 # webhook_url = "https://homeassistant.example.com/api/webhook/replace-me"
 # webhook_token = "replace-me"
 # webhook_allow_plain_http = false
+# webhook_verify_tls = true
+# webhook_ca_file = "/run/secrets/webhook-ca.pem"

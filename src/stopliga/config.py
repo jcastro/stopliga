@@ -146,13 +146,28 @@ def _validate_ntfy_url(url: str, *, allow_plain_http: bool) -> None:
         raise ConfigError("ntfy_url must not include query or fragment components")
 
 
+def _is_visible_ascii(value: str) -> bool:
+    return all(33 <= ord(ch) <= 126 for ch in value)
+
+
 def _validate_webhook_url(url: str, *, allow_plain_http: bool) -> None:
+    # Checked first: http.client rejects these at request time with errors that can echo the URL.
+    if not _is_visible_ascii(url):
+        raise ConfigError(
+            "webhook_url must contain only visible ASCII characters; percent-encode spaces and non-ASCII characters"
+        )
     _validate_notification_url(url, field_name="webhook_url")
     parsed = urlparse(url)
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("webhook_url must use https unless STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP=true")
     if parsed.fragment:
         raise ConfigError("webhook_url must not include a fragment component")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError("webhook_url must use a valid port between 1 and 65535") from exc
+    if port == 0:
+        raise ConfigError("webhook_url must use a valid port between 1 and 65535")
 
 
 def _validate_ntfy_topic(topic: str) -> None:
@@ -1246,6 +1261,11 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("STOPLIGA_TELEGRAM_TOPIC_ID must be > 0")
     if config.webhook_token and not config.webhook_url:
         raise ConfigError("STOPLIGA_WEBHOOK_TOKEN requires STOPLIGA_WEBHOOK_URL")
+    if config.webhook_token and not _is_visible_ascii(config.webhook_token):
+        # Never echo the token: it would end up in startup errors and logs.
+        raise ConfigError(
+            "STOPLIGA_WEBHOOK_TOKEN must contain only visible ASCII characters, without spaces or newlines"
+        )
     if config.router_type == "omada":
         if len(config.route_name.strip()) > 64:
             raise ConfigError("omada route_name must be 64 characters or fewer")

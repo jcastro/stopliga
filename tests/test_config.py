@@ -729,6 +729,55 @@ api_key = "file-api-key"
                     },
                 )
 
+    def test_webhook_url_must_use_a_valid_port(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        for url in (
+            "https://ha.example.com:99999/api/webhook/x",
+            "https://ha.example.com:0/api/webhook/x",
+            "https://ha.example.com:http/api/webhook/x",
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(ConfigError, "valid port"):
+                load_config(
+                    args,
+                    {
+                        "UNIFI_HOST": "10.0.0.2",
+                        "UNIFI_API_KEY": "test-api-key",
+                        "STOPLIGA_WEBHOOK_URL": url,
+                    },
+                )
+
+    def test_webhook_url_must_be_visible_ascii(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        for url in ("https://ha.example.com/api/webhook/café", "https://ha.example.com/api/webhook/a b"):
+            with self.subTest(url=url), self.assertRaisesRegex(ConfigError, "visible ASCII"):
+                load_config(
+                    args,
+                    {
+                        "UNIFI_HOST": "10.0.0.2",
+                        "UNIFI_API_KEY": "test-api-key",
+                        "STOPLIGA_WEBHOOK_URL": url,
+                    },
+                )
+
+    def test_webhook_token_must_be_visible_ascii_and_is_not_echoed(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        for token in ("secret-part\nsecond-line", "secret-tok€n", "secret token"):
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(ConfigError, "visible ASCII") as raised:
+                    load_config(
+                        args,
+                        {
+                            "UNIFI_HOST": "10.0.0.2",
+                            "UNIFI_API_KEY": "test-api-key",
+                            "STOPLIGA_WEBHOOK_URL": "https://ha.example.com/api/webhook/x",
+                            "STOPLIGA_WEBHOOK_TOKEN": token,
+                        },
+                    )
+                self.assertNotIn("secret", str(raised.exception))
+
     def test_ntfy_topic_must_be_single_path_segment(self) -> None:
         parser = build_parser()
         args = parser.parse_args([])

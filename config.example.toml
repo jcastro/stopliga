@@ -83,3 +83,8 @@ verify_tls = false
 # telegram_chat_id = "123456789"
 # telegram_group_id = "-1001234567890"
 # telegram_topic_id = 42
+#
+# Generic JSON webhook (Home Assistant, Node-RED, n8n...)
+# webhook_url = "https://homeassistant.example.com/api/webhook/replace-me"
+# webhook_token = "replace-me"
+# webhook_allow_plain_http = false

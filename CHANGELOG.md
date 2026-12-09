@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add a generic JSON webhook notification provider (`STOPLIGA_WEBHOOK_URL`, optional bearer `STOPLIGA_WEBHOOK_TOKEN`). It sends structured startup and block-status events, works with every router backend, supports `_FILE` secrets and redacts the URL path in logs.
+
 ## 0.1.33 — 2026-11-26
 
 - Report stale and future feed timestamps separately. Include the feed timestamp and its age or clock offset, and show the configured age limit when the feed is stale.

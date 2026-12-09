@@ -208,7 +208,7 @@ docker run -d \
   --env-file .env \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/config:/config:ro" \
-  ghcr.io/jcastro/stopliga:0.1.33
+  ghcr.io/jcastro/stopliga:0.1.34
 ```
 
 The `/config` mount is optional.
@@ -244,6 +244,7 @@ StopLiga can also notify through:
 - Gotify
 - ntfy
 - Telegram
+- a generic JSON webhook (for Home Assistant, Node-RED, n8n or your own endpoint)
 
 When notifications are configured and StopLiga runs in `loop` mode, it sends a startup test message once when the service begins so you can verify delivery without waiting for the next route change.
 
@@ -264,6 +265,95 @@ STOPLIGA_NTFY_TOPIC=replace-me-topic
 # STOPLIGA_NTFY_TOKEN=replace-me
 STOPLIGA_NTFY_PRIORITY=3
 ```
+
+### Generic webhook
+
+The webhook provider POSTs a JSON document to `STOPLIGA_WEBHOOK_URL` for the
+startup test and for every block status change. It works the same with every
+router backend. Unlike the chat providers, the payload carries structured
+fields, so automations do not need to parse the message text:
+
+```json
+{
+  "source": "stopliga",
+  "event": "block_status_changed",
+  "route": "StopLiga",
+  "router": "unifi",
+  "is_blocked": true,
+  "route_enabled": true,
+  "desired_destinations": 214,
+  "destination_scope": "ISP: all active ISPs / last 24h",
+  "title": "StopLiga",
+  "message": "🛡️ StopLiga ...",
+  "timestamp": "2026-12-09T18:00:00.000000+00:00"
+}
+```
+
+The startup message uses `"event": "startup"` and carries `route`, `router` and
+`mode` instead of the block fields. Only a direct 2xx response counts as
+delivered, an empty body included; the response body is not read. Redirects are
+not followed: a 3xx response fails delivery, so the event and the bearer token
+never reach another endpoint. Retries, pending delivery and acknowledgments work
+as for the other providers, and a webhook failure, including an invalid CA file,
+never stops synchronization or the other providers.
+
+```dotenv
+STOPLIGA_WEBHOOK_URL=https://homeassistant.example.com/api/webhook/replace-me
+# Optional: sent as "Authorization: Bearer <token>"
+# STOPLIGA_WEBHOOK_TOKEN=replace-me
+# Plain HTTP must be allowed explicitly, for example for a LAN-only endpoint
+# STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP=true
+# STOPLIGA_WEBHOOK_VERIFY_TLS=true
+# STOPLIGA_WEBHOOK_CA_FILE=/run/secrets/webhook-ca.pem
+```
+
+Webhook URLs often embed their secret in the path, so StopLiga redacts the path
+and query in logs and errors, and `STOPLIGA_WEBHOOK_URL_FILE` and
+`STOPLIGA_WEBHOOK_TOKEN_FILE` can read both values from files.
+
+The URL and the token must contain only visible ASCII characters (no spaces or
+newlines), and the port must be between 1 and 65535. Percent-encode the path
+and use punycode (`xn--`) for internationalized hostnames. StopLiga checks this
+at startup.
+
+#### What the webhook state means
+
+Treat the webhook as an indicator of the **last reported block state**, not as a
+live view of the route:
+
+- The `startup` event is a delivery check. It carries no block state.
+- `block_status_changed` is sent only when the block status changes.
+  `route_enabled` is a snapshot of the route at that moment.
+- With an active schedule, StopLiga can enable or disable the route without a
+  block status change, and no event is sent for that.
+
+A live VPN-route indicator would also need the initial route state and
+route-state events, which this provider does not send.
+
+#### Home Assistant example
+
+Create a webhook-triggered automation and point `STOPLIGA_WEBHOOK_URL` at
+`https://<your-home-assistant>/api/webhook/<webhook_id>`. Home Assistant webhooks
+do not use the bearer token, so treat the webhook id as the secret:
+
+```yaml
+automation:
+  - alias: StopLiga status
+    triggers:
+      - trigger: webhook
+        webhook_id: stopliga-replace-me
+        allowed_methods: [POST]
+        local_only: true
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.json.event == 'block_status_changed' }}"
+    actions:
+      - action: "input_boolean.turn_{{ 'on' if trigger.json.is_blocked else 'off' }}"
+        target:
+          entity_id: input_boolean.stopliga_blocking
+```
+
+Keep `local_only: true` when StopLiga reaches Home Assistant over the LAN.
 
 ## Feed Safety Ceiling
 

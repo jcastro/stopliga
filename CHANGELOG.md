@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.34 — 2026-12-09
+
+- Add a JSON webhook provider for Home Assistant, Node-RED and other automation tools. It sends startup and block-status events with every router backend, and supports bearer tokens, `_FILE` secrets and per-provider TLS settings.
+- Acknowledge webhook delivery on a direct HTTP 2xx response. Refuse redirects, redact the webhook path and query in errors, and report malformed URLs, including IPv6 addresses, as configuration errors.
+- Keep synchronization and the remaining notification providers running when a provider's CA file cannot be loaded.
+
 ## 0.1.33 — 2026-11-26
 
 - Report stale and future feed timestamps separately. Include the feed timestamp and its age or clock offset, and show the configured age limit when the feed is stale.

@@ -154,7 +154,8 @@ def _validate_webhook_url(url: str, *, allow_plain_http: bool) -> None:
     # Checked first: http.client rejects these at request time with errors that can echo the URL.
     if not _is_visible_ascii(url):
         raise ConfigError(
-            "webhook_url must contain only visible ASCII characters; percent-encode spaces and non-ASCII characters"
+            "webhook_url must contain only visible ASCII characters; percent-encode spaces and non-ASCII "
+            "characters in the path and use punycode (xn--) for internationalized hostnames"
         )
     _validate_notification_url(url, field_name="webhook_url")
     parsed = urlparse(url)
@@ -1261,10 +1262,13 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("STOPLIGA_TELEGRAM_TOPIC_ID must be > 0")
     if config.webhook_token and not config.webhook_url:
         raise ConfigError("STOPLIGA_WEBHOOK_TOKEN requires STOPLIGA_WEBHOOK_URL")
-    if config.webhook_token and not _is_visible_ascii(config.webhook_token):
+    if config.webhook_token is not None and (
+        not isinstance(config.webhook_token, str) or not _is_visible_ascii(config.webhook_token)
+    ):
         # Never echo the token: it would end up in startup errors and logs.
         raise ConfigError(
-            "STOPLIGA_WEBHOOK_TOKEN must contain only visible ASCII characters, without spaces or newlines"
+            "webhook token (STOPLIGA_WEBHOOK_TOKEN, STOPLIGA_WEBHOOK_TOKEN_FILE, webhook_token or --webhook-token) "
+            "must be a string of visible ASCII characters, without spaces or newlines"
         )
     if config.router_type == "omada":
         if len(config.route_name.strip()) > 64:

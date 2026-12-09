@@ -778,6 +778,22 @@ api_key = "file-api-key"
                     )
                 self.assertNotIn("secret", str(raised.exception))
 
+    def test_webhook_token_from_toml_must_be_a_string(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.toml"
+            config_path.write_text(
+                """
+[notifications]
+webhook_url = "https://ha.example.com/api/webhook/x"
+webhook_token = 12345
+                """.strip(),
+                encoding="utf-8",
+            )
+            parser = build_parser()
+            args = parser.parse_args(["--config", str(config_path)])
+            with self.assertRaisesRegex(ConfigError, "must be a string"):
+                load_config(args, {"UNIFI_HOST": "10.0.0.2", "UNIFI_API_KEY": "test-api-key"})
+
     def test_ntfy_topic_must_be_single_path_segment(self) -> None:
         parser = build_parser()
         args = parser.parse_args([])

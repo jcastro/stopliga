@@ -146,6 +146,15 @@ def _validate_ntfy_url(url: str, *, allow_plain_http: bool) -> None:
         raise ConfigError("ntfy_url must not include query or fragment components")
 
 
+def _validate_webhook_url(url: str, *, allow_plain_http: bool) -> None:
+    _validate_notification_url(url, field_name="webhook_url")
+    parsed = urlparse(url)
+    if parsed.scheme == "http" and not allow_plain_http:
+        raise ConfigError("webhook_url must use https unless STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP=true")
+    if parsed.fragment:
+        raise ConfigError("webhook_url must not include a fragment component")
+
+
 def _validate_ntfy_topic(topic: str) -> None:
     if not topic.strip():
         raise ConfigError("ntfy_topic must not be empty")
@@ -317,6 +326,11 @@ def load_config_file(path: Path | None) -> dict[str, Any]:
         "ntfy_allow_plain_http": notifications.get("ntfy_allow_plain_http"),
         "telegram_verify_tls": notifications.get("telegram_verify_tls"),
         "telegram_ca_file": notifications.get("telegram_ca_file"),
+        "webhook_url": notifications.get("webhook_url"),
+        "webhook_token": notifications.get("webhook_token"),
+        "webhook_verify_tls": notifications.get("webhook_verify_tls"),
+        "webhook_ca_file": notifications.get("webhook_ca_file"),
+        "webhook_allow_plain_http": notifications.get("webhook_allow_plain_http"),
     }
 
 
@@ -404,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--telegram-chat-id", default=None, help="Telegram user/chat id")
     parser.add_argument("--telegram-group-id", default=None, help="Telegram group or supergroup id")
     parser.add_argument("--telegram-topic-id", type=int, default=None, help="Telegram forum topic id")
+    parser.add_argument("--webhook-url", default=None, help="Generic JSON webhook URL")
+    parser.add_argument("--webhook-token", default=None, help="Bearer token for the generic webhook")
     parser.add_argument("--notification-timeout", type=float, default=None, help="Notification HTTP timeout in seconds")
     parser.add_argument("--notification-retries", type=int, default=None, help="Notification retry count")
 
@@ -1120,6 +1136,45 @@ def load_config(args: argparse.Namespace, environ: Mapping[str, str] | None = No
         telegram_ca_file=_parse_path(value, field_name="telegram_ca_file")
         if (value := _first(_env_value(env, "STOPLIGA_TELEGRAM_CA_FILE"), file_cfg.get("telegram_ca_file")))
         else None,
+        webhook_url=_normalize_optional_string(
+            _first(
+                args.webhook_url,
+                _env_secret_first(
+                    env,
+                    field_name="webhook_url",
+                    key="STOPLIGA_WEBHOOK_URL",
+                    key_file="STOPLIGA_WEBHOOK_URL_FILE",
+                ),
+                file_cfg.get("webhook_url"),
+                DEFAULTS.webhook_url,
+            ),
+            field_name="webhook_url",
+        ),
+        webhook_token=_first(
+            args.webhook_token,
+            _env_secret_first(
+                env, field_name="webhook_token", key="STOPLIGA_WEBHOOK_TOKEN", key_file="STOPLIGA_WEBHOOK_TOKEN_FILE"
+            ),
+            file_cfg.get("webhook_token"),
+            DEFAULTS.webhook_token,
+        ),
+        webhook_verify_tls=(
+            _parse_bool(value, field_name="webhook_verify_tls")
+            if (value := _first(_env_value(env, "STOPLIGA_WEBHOOK_VERIFY_TLS"), file_cfg.get("webhook_verify_tls")))
+            is not None
+            else None
+        ),
+        webhook_ca_file=_parse_path(value, field_name="webhook_ca_file")
+        if (value := _first(_env_value(env, "STOPLIGA_WEBHOOK_CA_FILE"), file_cfg.get("webhook_ca_file")))
+        else None,
+        webhook_allow_plain_http=_parse_bool(
+            _first(
+                _env_value(env, "STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP"),
+                file_cfg.get("webhook_allow_plain_http"),
+                DEFAULTS.webhook_allow_plain_http,
+            ),
+            field_name="webhook_allow_plain_http",
+        ),
     )
 
     validate_config(config, validate_connection=validate and not args.healthcheck)
@@ -1189,6 +1244,8 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("STOPLIGA_TELEGRAM_TOPIC_ID requires STOPLIGA_TELEGRAM_GROUP_ID or STOPLIGA_TELEGRAM_CHAT_ID")
     if config.telegram_topic_id is not None and config.telegram_topic_id <= 0:
         raise ConfigError("STOPLIGA_TELEGRAM_TOPIC_ID must be > 0")
+    if config.webhook_token and not config.webhook_url:
+        raise ConfigError("STOPLIGA_WEBHOOK_TOKEN requires STOPLIGA_WEBHOOK_URL")
     if config.router_type == "omada":
         if len(config.route_name.strip()) > 64:
             raise ConfigError("omada route_name must be 64 characters or fewer")
@@ -1210,6 +1267,8 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         _validate_ntfy_url(config.ntfy_url, allow_plain_http=config.ntfy_allow_plain_http)
     if config.ntfy_topic:
         _validate_ntfy_topic(config.ntfy_topic)
+    if config.webhook_url:
+        _validate_webhook_url(config.webhook_url, allow_plain_http=config.webhook_allow_plain_http)
     if config.telegram_bot_token:
         if config.telegram_verify_tls is False:
             raise ConfigError("telegram_verify_tls=false is not supported; Telegram notifications must verify TLS")

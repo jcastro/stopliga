@@ -13,17 +13,21 @@ from urllib.parse import urlparse, urlunparse
 from .errors import NetworkError, NotificationDeliveryError, StopLigaError
 from .logging_utils import log_event
 from .models import Config, SyncResult
+from .state import utcnow_iso
 from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
 
 DEFAULT_USER_AGENT = "stopliga/0.1.33"
 
 
-def _safe_notification_url(url: str) -> str:
+def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
     parsed = urlparse(url)
     netloc = parsed.hostname or ""
     if parsed.port:
         netloc = f"{netloc}:{parsed.port}"
     path = parsed.path
+    if redact_path:
+        # Webhook paths often embed the shared secret (for example Home Assistant webhook ids).
+        return urlunparse((parsed.scheme, netloc, "/***" if path.strip("/") else path, "", "", ""))
     if parsed.hostname == "api.telegram.org" and "/bot" in path:
         prefix, _, suffix = path.partition("/bot")
         _, _, after_token = suffix.partition("/")
@@ -68,12 +72,13 @@ def _post_json(
     verify_tls: bool,
     ca_file,
     headers: dict[str, str] | None = None,
+    redact_path: bool = False,
 ) -> dict[str, Any] | None:
     body = compact_json_bytes(payload)
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file))
     )
-    safe_url = _safe_notification_url(url)
+    safe_url = _safe_notification_url(url, redact_path=redact_path)
     logger = logging.getLogger("stopliga.notify")
     for attempt in range(1, max(1, retries) + 1):
         request = urllib.request.Request(
@@ -162,6 +167,17 @@ def _telegram_request_config(config: Config) -> ProviderRequestConfig:
     )
 
 
+def _webhook_request_config(config: Config) -> ProviderRequestConfig:
+    return ProviderRequestConfig(
+        timeout=config.notification_timeout,
+        retries=config.notification_retries,
+        verify_tls=config.webhook_verify_tls
+        if config.webhook_verify_tls is not None
+        else config.notification_verify_tls,
+        ca_file=config.webhook_ca_file or config.notification_ca_file,
+    )
+
+
 def _blocked_label(is_blocked: bool) -> str:
     return "ACTIVE" if is_blocked else "INACTIVE"
 
@@ -174,6 +190,8 @@ def _configured_notification_providers(config: Config) -> list[str]:
         providers.append("ntfy")
     if config.telegram_bot_token and config.resolved_telegram_chat_id():
         providers.append("Telegram")
+    if config.webhook_url:
+        providers.append("Webhook")
     return providers
 
 
@@ -280,8 +298,24 @@ def _extract_telegram_message_id(response: dict[str, Any] | None) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _webhook_payload(title: str, message: str, event: dict[str, Any] | None) -> dict[str, Any]:
+    return {
+        "source": "stopliga",
+        **(event or {}),
+        "title": title,
+        "message": message,
+        "timestamp": utcnow_iso(),
+    }
+
+
 def _send_notification_message(
-    config: Config, *, title: str, message: str, providers: set[str] | None = None, raise_on_failure: bool = True
+    config: Config,
+    *,
+    title: str,
+    message: str,
+    providers: set[str] | None = None,
+    raise_on_failure: bool = True,
+    event: dict[str, Any] | None = None,
 ) -> NotificationState:
     if not config.has_notifications():
         return NotificationState()
@@ -375,6 +409,26 @@ def _send_notification_message(
             failures["telegram"] = str(exc)
             log_event(logger, logging.ERROR, "notification_provider_failed", provider="telegram", error=exc)
 
+    if config.webhook_url and (providers is None or "webhook" in providers):
+        try:
+            request_config = _webhook_request_config(config)
+            headers = {"Authorization": f"Bearer {config.webhook_token}"} if config.webhook_token else None
+            _post_json(
+                config.webhook_url,
+                _webhook_payload(title, message, event),
+                timeout=request_config.timeout,
+                retries=request_config.retries,
+                verify_tls=request_config.verify_tls,
+                ca_file=request_config.ca_file,
+                headers=headers,
+                redact_path=True,
+            )
+            delivered.append("webhook")
+            log_event(logger, logging.INFO, "notification_sent", provider="webhook")
+        except StopLigaError as exc:
+            failures["webhook"] = str(exc)
+            log_event(logger, logging.ERROR, "notification_provider_failed", provider="webhook", error=exc)
+
     if failures and raise_on_failure:
         raise NotificationDeliveryError(failures)
     return NotificationState(
@@ -395,7 +449,17 @@ def send_startup_notification(config: Config) -> None:
     if not message:
         return
 
-    _send_notification_message(config, title="StopLiga Startup", message=message)
+    _send_notification_message(
+        config,
+        title="StopLiga Startup",
+        message=message,
+        event={
+            "event": "startup",
+            "route": config.route_name,
+            "router": config.router_type,
+            "mode": config.run_mode,
+        },
+    )
 
 
 def notification_targets(config: Config, result: SyncResult, previous_state: dict[str, object]) -> set[str]:
@@ -430,5 +494,18 @@ def send_notifications(config: Config, result: SyncResult, previous_state: dict[
     if not message:
         return NotificationState()
     return _send_notification_message(
-        config, title="StopLiga", message=message, providers=targets, raise_on_failure=False
+        config,
+        title="StopLiga",
+        message=message,
+        providers=targets,
+        raise_on_failure=False,
+        event={
+            "event": "block_status_changed",
+            "route": result.route_name,
+            "router": config.router_type,
+            "is_blocked": result.is_blocked,
+            "route_enabled": result.desired_enabled,
+            "desired_destinations": result.desired_destinations,
+            "destination_scope": _destination_scope_label(config),
+        },
     )

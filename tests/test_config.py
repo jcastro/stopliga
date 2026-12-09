@@ -668,6 +668,67 @@ api_key = "file-api-key"
                 },
             )
 
+    def test_webhook_configuration_loads_from_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            url_file = Path(tmpdir) / "webhook_url.txt"
+            url_file.write_text("https://ha.example.com/api/webhook/stopliga-secret\n", encoding="utf-8")
+            parser = build_parser()
+            args = parser.parse_args([])
+            config = load_config(
+                args,
+                {
+                    "UNIFI_HOST": "10.0.0.2",
+                    "UNIFI_API_KEY": "test-api-key",
+                    "STOPLIGA_WEBHOOK_URL_FILE": str(url_file),
+                    "STOPLIGA_WEBHOOK_TOKEN": "webhook-token",
+                    "STOPLIGA_WEBHOOK_VERIFY_TLS": "false",
+                },
+            )
+            self.assertEqual(config.webhook_url, "https://ha.example.com/api/webhook/stopliga-secret")
+            self.assertEqual(config.webhook_token, "webhook-token")
+            self.assertFalse(config.webhook_verify_tls)
+            self.assertTrue(config.has_notifications())
+
+    def test_webhook_token_requires_url(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        with self.assertRaises(ConfigError):
+            load_config(
+                args,
+                {
+                    "UNIFI_HOST": "10.0.0.2",
+                    "UNIFI_API_KEY": "test-api-key",
+                    "STOPLIGA_WEBHOOK_TOKEN": "webhook-token",
+                },
+            )
+
+    def test_webhook_plain_http_requires_explicit_override(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        env = {
+            "UNIFI_HOST": "10.0.0.2",
+            "UNIFI_API_KEY": "test-api-key",
+            "STOPLIGA_WEBHOOK_URL": "http://homeassistant.local:8123/api/webhook/stopliga",
+        }
+        with self.assertRaises(ConfigError):
+            load_config(args, env)
+        config = load_config(args, {**env, "STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP": "true"})
+        self.assertTrue(config.webhook_allow_plain_http)
+
+    def test_webhook_url_must_not_include_fragment_or_credentials(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        for url in ("https://ha.example.com/api/webhook/x#frag", "https://user:pass@ha.example.com/api/webhook/x"):
+            with self.subTest(url=url), self.assertRaises(ConfigError):
+                load_config(
+                    args,
+                    {
+                        "UNIFI_HOST": "10.0.0.2",
+                        "UNIFI_API_KEY": "test-api-key",
+                        "STOPLIGA_WEBHOOK_URL": url,
+                    },
+                )
+
     def test_ntfy_topic_must_be_single_path_segment(self) -> None:
         parser = build_parser()
         args = parser.parse_args([])

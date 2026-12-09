@@ -93,6 +93,11 @@ class Config:
     ntfy_allow_plain_http: bool = False
     telegram_verify_tls: bool | None = None
     telegram_ca_file: Path | None = None
+    webhook_url: str | None = None
+    webhook_token: str | None = None
+    webhook_verify_tls: bool | None = None
+    webhook_ca_file: Path | None = None
+    webhook_allow_plain_http: bool = False
 
     def __post_init__(self) -> None:
         resolved_router_type = self.router_type
@@ -129,6 +134,7 @@ class Config:
             (self.gotify_url and self.gotify_token)
             or (self.ntfy_url and self.ntfy_topic)
             or (self.telegram_bot_token and self.resolved_telegram_chat_id())
+            or self.webhook_url
         )
 
     def resolved_telegram_chat_id(self) -> str | None:

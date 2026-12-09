@@ -67,6 +67,7 @@ class FakeState:
     fail_linked_list_update_on_calls: tuple[int, ...] = ()
     gotify_messages: list[dict[str, Any]] = field(default_factory=list)
     ntfy_messages: list[dict[str, Any]] = field(default_factory=list)
+    webhook_messages: list[dict[str, Any]] = field(default_factory=list)
     telegram_messages: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -186,6 +187,15 @@ class FakeUniFiHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
             self.state.ntfy_messages.append({"authorization": self.headers.get("Authorization"), **payload})
             self._send_json(200, {"id": f"ntfy-{len(self.state.ntfy_messages)}"})
+            return
+
+        if path.startswith("/webhook/"):
+            payload = self._read_json()
+            self.state.webhook_messages.append({"authorization": self.headers.get("Authorization"), **payload})
+            # Home Assistant webhooks answer with an empty body.
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
 
         if path.startswith("/telegram/bot") and path.endswith("/sendMessage"):
@@ -558,6 +568,49 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.assertEqual(state.ntfy_messages[0]["title"], "StopLiga Startup")
             self.assertIn("Startup notification test", state.ntfy_messages[0]["message"])
             self.assertIn("Providers: ntfy", state.ntfy_messages[0]["message"])
+
+    def test_loop_mode_sends_webhook_startup_notification_once(self) -> None:
+        state = FakeState(
+            status_payload={"isBlocked": False},
+            ip_lines=["192.0.2.10"],
+            route={
+                "_id": "route-1",
+                "name": "LaLiga",
+                "enabled": False,
+                "network_id": "vpn-network-1",
+                "target_devices": [{"client_mac": "aa:bb:cc:dd:ee:01", "type": "CLIENT"}],
+                "ip_addresses": [],
+            },
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            TestServer(state, https=True) as unifi,
+            TestServer(state, https=False) as feed,
+        ):
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text(json.dumps({"last_is_blocked": False}), encoding="utf-8")
+            config = self.make_config(
+                state_dir=tmpdir,
+                run_mode="loop",
+                interval_seconds=1,
+                port=int(unifi.base_url.rsplit(":", 1)[1]),
+                status_url=f"{feed.base_url}/feed/status.json",
+                ip_list_url=f"{feed.base_url}/feed/ip_list.txt",
+                webhook_url=f"{feed.base_url}/webhook/secret-id",
+            )
+            exit_code = StopLigaService(config).run_loop(TwoIterationStopEvent())
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(len(state.webhook_messages), 1)
+            message = state.webhook_messages[0]
+            self.assertIsNone(message["authorization"])
+            self.assertEqual(message["source"], "stopliga")
+            self.assertEqual(message["event"], "startup")
+            self.assertEqual(message["route"], "LaLiga")
+            self.assertEqual(message["router"], "unifi")
+            self.assertEqual(message["mode"], "loop")
+            self.assertEqual(message["title"], "StopLiga Startup")
+            self.assertIn("Providers: Webhook", message["message"])
+            self.assertIn("timestamp", message)
 
     def test_startup_notification_failure_does_not_block_loop(self) -> None:
         state = FakeState(
@@ -1610,6 +1663,52 @@ class ServiceIntegrationTests(unittest.TestCase):
             persisted = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(persisted["last_ntfy_message_id"], "ntfy-1")
 
+    def test_webhook_notification_is_sent_for_block_change(self) -> None:
+        state = FakeState(
+            status_payload={"isBlocked": True},
+            ip_lines=["192.0.2.10", "198.51.100.0/24"],
+            route={
+                "_id": "route-1",
+                "name": "LaLiga",
+                "enabled": False,
+                "network_id": "vpn-network-1",
+                "target_devices": [{"client_mac": "aa:bb:cc:dd:ee:01", "type": "CLIENT"}],
+                "ip_addresses": [{"ip_or_subnet": "203.0.113.0/24", "ip_version": "IPv4"}],
+            },
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            TestServer(state, https=True) as unifi,
+            TestServer(state, https=False) as feed,
+        ):
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text(json.dumps({"last_is_blocked": False}), encoding="utf-8")
+            config = self.make_config(
+                state_dir=tmpdir,
+                port=int(unifi.base_url.rsplit(":", 1)[1]),
+                status_url=f"{feed.base_url}/feed/status.json",
+                ip_list_url=f"{feed.base_url}/feed/ip_list.txt",
+                webhook_url=f"{feed.base_url}/webhook/secret-id",
+                webhook_token="webhook-token",
+            )
+            StopLigaService(config).run_once()
+
+            self.assertEqual(len(state.webhook_messages), 1)
+            message = state.webhook_messages[0]
+            self.assertEqual(message["authorization"], "Bearer webhook-token")
+            self.assertEqual(message["source"], "stopliga")
+            self.assertEqual(message["event"], "block_status_changed")
+            self.assertEqual(message["route"], "LaLiga")
+            self.assertEqual(message["router"], "unifi")
+            self.assertIs(message["is_blocked"], True)
+            self.assertIs(message["route_enabled"], True)
+            self.assertEqual(message["desired_destinations"], 2)
+            self.assertEqual(message["destination_scope"], "ISP: all active ISPs / last 24h")
+            self.assertEqual(message["title"], "StopLiga")
+            self.assertIn("Block status: INACTIVE -> ACTIVE", message["message"])
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIs(persisted["last_notified_blocked"]["webhook"], True)
+
     def test_telegram_notification_is_sent_for_block_change(self) -> None:
         state = FakeState(
             status_payload={"isBlocked": False},
@@ -1877,6 +1976,10 @@ class ServiceIntegrationTests(unittest.TestCase):
     def test_notification_error_redacts_telegram_token(self) -> None:
         safe = _safe_notification_url("https://api.telegram.org/bot123456:secret-token/sendMessage")
         self.assertEqual(safe, "https://api.telegram.org/bot***/sendMessage")
+
+    def test_notification_error_redacts_webhook_path(self) -> None:
+        safe = _safe_notification_url("https://ha.example.com/api/webhook/secret-id?token=abc#frag", redact_path=True)
+        self.assertEqual(safe, "https://ha.example.com/***")
 
     def test_state_records_last_sync_id(self) -> None:
         state = FakeState(

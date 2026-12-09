@@ -308,8 +308,13 @@ STOPLIGA_WEBHOOK_URL=https://homeassistant.example.com/api/webhook/replace-me
 ```
 
 Webhook URLs often embed their secret in the path, so StopLiga redacts the path
-in logs and errors, and `STOPLIGA_WEBHOOK_URL_FILE` and
+and query in logs and errors, and `STOPLIGA_WEBHOOK_URL_FILE` and
 `STOPLIGA_WEBHOOK_TOKEN_FILE` can read both values from files.
+
+The URL and the token must contain only visible ASCII characters (no spaces or
+newlines), and the port must be between 1 and 65535. Percent-encode the path
+and use punycode (`xn--`) for internationalized hostnames. StopLiga checks this
+at startup.
 
 #### What the webhook state means
 

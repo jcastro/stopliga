@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.34 — 2026-12-09
 
-- Add a generic JSON webhook notification provider (`STOPLIGA_WEBHOOK_URL`, optional bearer `STOPLIGA_WEBHOOK_TOKEN`). It sends structured startup and block-status events, works with every router backend, supports `_FILE` secrets and redacts the URL path in logs. Delivery is acknowledged only by a direct 2xx status; redirects are refused, and webhook failures, including CA or request setup errors, never stop synchronization or the other providers.
+- Add a JSON webhook provider for Home Assistant, Node-RED and other automation tools. It sends startup and block-status events with every router backend, and supports bearer tokens, `_FILE` secrets and per-provider TLS settings.
+- Acknowledge webhook delivery on a direct HTTP 2xx response. Refuse redirects, redact the webhook path and query in errors, and report malformed URLs, including IPv6 addresses, as configuration errors.
+- Keep synchronization and the remaining notification providers running when a provider's CA file cannot be loaded.
 
 ## 0.1.33 — 2026-11-26
 

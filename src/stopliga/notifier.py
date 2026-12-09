@@ -17,12 +17,17 @@ from .models import Config, SyncResult
 from .state import utcnow_iso
 from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
 
-DEFAULT_USER_AGENT = "stopliga/0.1.33"
+DEFAULT_USER_AGENT = "stopliga/0.1.34"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "<invalid URL>"
     netloc = parsed.hostname or ""
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
     try:
         port = parsed.port
     except ValueError:
@@ -79,10 +84,13 @@ def _post_json(
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     body = compact_json_bytes(payload)
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file))
-    )
     safe_url = _safe_notification_url(url)
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file))
+        )
+    except (OSError, ValueError) as exc:
+        raise NetworkError(f"Notification setup failed for {safe_url}: {_safe_transport_error(exc)}") from None
     logger = logging.getLogger("stopliga.notify")
     for attempt in range(1, max(1, retries) + 1):
         request = urllib.request.Request(

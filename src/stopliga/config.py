@@ -9,7 +9,7 @@ import os
 import tomllib
 from pathlib import Path
 from typing import Any, Mapping, cast, get_args
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from .errors import ConfigError
 from .schedule import ActiveSchedule
@@ -120,26 +120,28 @@ def _normalize_destination_field(value: Any) -> str:
     return value.strip()
 
 
-def _validate_notification_url(url: str, *, field_name: str) -> None:
-    parsed = urlparse(url)
+def _validate_notification_url(url: str, *, field_name: str) -> ParseResult:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise ConfigError(f"{field_name} must be a valid URL") from None
     if parsed.scheme not in {"https", "http"}:
         raise ConfigError(f"{field_name} must use http or https, not {parsed.scheme!r}")
     if not parsed.hostname:
         raise ConfigError(f"{field_name} must include a hostname")
     if parsed.username or parsed.password:
         raise ConfigError(f"{field_name} must not embed credentials")
+    return parsed
 
 
 def _validate_gotify_url(url: str, *, allow_plain_http: bool) -> None:
-    _validate_notification_url(url, field_name="gotify_url")
-    parsed = urlparse(url)
+    parsed = _validate_notification_url(url, field_name="gotify_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("gotify_url must use https unless STOPLIGA_GOTIFY_ALLOW_PLAIN_HTTP=true")
 
 
 def _validate_ntfy_url(url: str, *, allow_plain_http: bool) -> None:
-    _validate_notification_url(url, field_name="ntfy_url")
-    parsed = urlparse(url)
+    parsed = _validate_notification_url(url, field_name="ntfy_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("ntfy_url must use https unless STOPLIGA_NTFY_ALLOW_PLAIN_HTTP=true")
     if parsed.query or parsed.fragment:
@@ -157,8 +159,7 @@ def _validate_webhook_url(url: str, *, allow_plain_http: bool) -> None:
             "webhook_url must contain only visible ASCII characters; percent-encode spaces and non-ASCII "
             "characters in the path and use punycode (xn--) for internationalized hostnames"
         )
-    _validate_notification_url(url, field_name="webhook_url")
-    parsed = urlparse(url)
+    parsed = _validate_notification_url(url, field_name="webhook_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("webhook_url must use https unless STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP=true")
     if parsed.fragment:

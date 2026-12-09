@@ -747,6 +747,25 @@ api_key = "file-api-key"
                     },
                 )
 
+    def test_webhook_url_must_have_a_valid_ipv6_address(self) -> None:
+        args = build_parser().parse_args([])
+        env = {
+            "UNIFI_HOST": "10.0.0.2",
+            "UNIFI_API_KEY": "test-api-key",
+        }
+        for url in (
+            "https://[fd00::1:8123/api/webhook/secret-id",
+            "https://[bad-address]:8123/api/webhook/secret-id",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ConfigError, "webhook_url must be a valid URL") as raised:
+                    load_config(args, {**env, "STOPLIGA_WEBHOOK_URL": url})
+                self.assertNotIn("secret-id", str(raised.exception))
+
+        valid_url = "https://[fd00::1]:8123/api/webhook/secret-id"
+        config = load_config(args, {**env, "STOPLIGA_WEBHOOK_URL": valid_url})
+        self.assertEqual(config.webhook_url, valid_url)
+
     def test_webhook_url_must_be_visible_ascii(self) -> None:
         parser = build_parser()
         args = parser.parse_args([])

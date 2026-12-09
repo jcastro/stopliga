@@ -634,7 +634,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.assertIn("Providers: Webhook", message["message"])
             self.assertIn("timestamp", message)
 
-    def test_startup_notification_failure_does_not_block_loop(self) -> None:
+    def test_startup_provider_ca_failure_does_not_block_loop_or_webhook(self) -> None:
         state = FakeState(
             status_payload={"isBlocked": False},
             ip_lines=["192.0.2.10"],
@@ -659,32 +659,19 @@ class ServiceIntegrationTests(unittest.TestCase):
                 port=int(unifi.base_url.rsplit(":", 1)[1]),
                 status_url=f"{feed.base_url}/feed/status.json",
                 ip_list_url=f"{feed.base_url}/feed/ip_list.txt",
-                gotify_url="https://gotify.example",
+                gotify_url=f"{feed.base_url}/gotify",
                 gotify_token="gotify-token",
+                gotify_ca_file=Path(tmpdir) / "missing-ca.pem",
+                webhook_url=f"{feed.base_url}/webhook/secret-id",
             )
-            import stopliga.notifier as notifier  # noqa: WPS433
-
-            original_post_json = notifier._post_json
-
-            def fake_post_json(
-                url: str,
-                payload: dict[str, Any],
-                *,
-                timeout: float,
-                retries: int,
-                verify_tls: bool,
-                ca_file: Any,
-                headers: dict[str, str] | None = None,
-            ) -> None:
-                raise NetworkError("gotify down")
-
-            notifier._post_json = fake_post_json
-            try:
+            with self.assertLogs("stopliga.notify", level="ERROR") as captured:
                 exit_code = StopLigaService(config).run_loop(SingleIterationStopEvent())
-            finally:
-                notifier._post_json = original_post_json
 
             self.assertEqual(exit_code, 0)
+            self.assertEqual(state.gotify_messages, [])
+            self.assertEqual([message["event"] for message in state.webhook_messages], ["startup"])
+            errors = [str(getattr(record, "fields", {}).get("error")) for record in captured.records]
+            self.assertTrue(any("Notification setup failed" in error for error in errors))
             payload = json.loads((Path(tmpdir) / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "success")
 
@@ -2143,6 +2130,10 @@ class ServiceIntegrationTests(unittest.TestCase):
     def test_notification_error_redacts_webhook_path(self) -> None:
         safe = _safe_notification_url("https://ha.example.com/api/webhook/secret-id?token=abc#frag", redact_path=True)
         self.assertEqual(safe, "https://ha.example.com/***")
+        safe = _safe_notification_url("https://[fd00::1]:8123/api/webhook/secret-id", redact_path=True)
+        self.assertEqual(safe, "https://[fd00::1]:8123/***")
+        safe = _safe_notification_url("https://[fd00::1:8123/api/webhook/secret-id", redact_path=True)
+        self.assertEqual(safe, "<invalid URL>")
 
     def test_state_records_last_sync_id(self) -> None:
         state = FakeState(

@@ -1259,9 +1259,8 @@ class ServiceIntegrationTests(unittest.TestCase):
             with self.assertRaises(StateError):
                 StopLigaService(config).run_once()
             self.assertIsNone(state.route)
-            self.assertEqual(
-                json.loads((Path(tmpdir) / "bootstrap_guard.json").read_text())["bootstrap_source"], "auto-bootstrap"
-            )
+            # A directory in place of state.json fails before bootstrap discovery.
+            self.assertFalse((Path(tmpdir) / "bootstrap_guard.json").exists())
 
     def test_linked_list_rejects_wrong_ip_family(self) -> None:
         state = FakeState(

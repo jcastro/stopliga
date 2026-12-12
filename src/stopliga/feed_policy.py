@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from urllib.parse import urljoin, urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 from .errors import ConfigError
 
@@ -22,6 +22,17 @@ def is_private_hostname(hostname: str) -> bool:
     return bool(ip_value.is_private or ip_value.is_loopback or ip_value.is_link_local or ip_value.is_reserved)
 
 
+def _parse_feed_url(url: str, field_name: str) -> ParseResult:
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        raise ConfigError(f"{field_name} must contain a valid hostname and port") from None
+    if port == 0:
+        raise ConfigError(f"{field_name} must use a port between 1 and 65535")
+    return parsed
+
+
 def validate_feed_url(
     url: str,
     *,
@@ -29,7 +40,7 @@ def validate_feed_url(
     allow_private_hosts: bool,
     allow_dns: bool = False,
 ) -> None:
-    parsed = urlparse(url)
+    parsed = _parse_feed_url(url, field_name)
     if parsed.scheme == "dns":
         if not allow_dns:
             raise ConfigError(f"{field_name} must use http or https, not {parsed.scheme!r}")
@@ -58,9 +69,12 @@ def validate_feed_redirect_url(
     source_url: str,
     allow_private_hosts: bool,
 ) -> None:
-    resolved_url = urljoin(source_url, redirect_url)
-    parsed = urlparse(resolved_url)
-    source_host = urlparse(source_url).hostname
+    try:
+        resolved_url = urljoin(source_url, redirect_url)
+    except ValueError:
+        raise ConfigError("Invalid feed redirect target") from None
+    parsed = _parse_feed_url(resolved_url, "feed redirect target")
+    source_host = _parse_feed_url(source_url, "feed source").hostname
     source_is_explicit_loopback = source_host in LOOPBACK_HTTP_HOSTS
 
     if parsed.scheme not in {"https", "http"}:

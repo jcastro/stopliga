@@ -189,6 +189,15 @@ class UpdatePlan:
     linked_list_changed_fields: list[str] = field(default_factory=list)
     linked_list_current_destinations: list[str] = field(default_factory=list)
     raw_route: dict[str, Any] | None = None
+    preserved_destination_count: int | None = None
+
+    @property
+    def current_destination_count(self) -> int | None:
+        if self.preserved_destination_count is not None:
+            return self.preserved_destination_count
+        if self.linked_list_id and not self.linked_list_endpoint:
+            return None  # Disabling the route did not require a separate list read.
+        return len(self.current_destinations)
 
     @property
     def has_changes(self) -> bool:
@@ -214,7 +223,7 @@ class SyncResult:
     desired_enabled: bool
     current_enabled: bool | None
     desired_destinations: int
-    current_destinations: int
+    current_destinations: int | None
     invalid_entries: int
     feed_hash: str
     destinations_hash: str

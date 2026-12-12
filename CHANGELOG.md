@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.35 — 2026-12-12
+
+- Stop before writing to the router if the saved state cannot be read. Preserve the journal and pending notification acknowledgements for recovery.
+- Verify that UniFi rollbacks restore the original destinations, including empty lists. Keep uncertain changes pending for reconciliation.
+- Disable UniFi routes without fetching a linked list or rebuilding unchanged destinations. Check that the route keeps its linked list.
+- Count distinct operators per Cloudflare IP in Hayahora history. Discard other operators' destination rows while streaming a filtered feed, preserving global block detection and freshness checks.
+- Require an explicit boolean route status from Omada both before an update and during verification.
+- Validate feed ports at startup and handle unavailable or invalid custom feed CA files as recoverable download failures.
+- Avoid rewriting state when every notification attempt fails. Keep undelivered notifications pending and persist successful acknowledgements.
+
 ## 0.1.34 — 2026-12-09
 
 - Add a JSON webhook provider for Home Assistant, Node-RED and other automation tools. It sends startup and block-status events with every router backend, and supports bearer tokens, `_FILE` secrets and per-provider TLS settings.

@@ -233,7 +233,10 @@ def normalize_ip_objects(entries: Sequence[Any]) -> list[str]:
     for entry in entries:
         raw_value = ip_entry_value(entry)
         if raw_value is not None:
-            token, key = canonicalize_ip_token_with_key(raw_value)
+            try:
+                token, key = canonicalize_ip_token_with_key(raw_value)
+            except ValueError as exc:
+                raise UnsupportedRouteShapeError("Invalid IP in UniFi route") from exc
             values.setdefault(token, key)
             continue
         if isinstance(entry, dict):
@@ -852,7 +855,10 @@ class LinkedTrafficMatchingListHelper:
         if entries_match_desired_ips(current_items, desired_list):
             current_destinations = desired_list
         else:
-            current_destinations = sort_ip_tokens(str(item) for item in current_items)
+            try:
+                current_destinations = sort_ip_tokens(str(item) for item in current_items)
+            except ValueError as exc:
+                raise UnsupportedRouteShapeError(f"Linked list {list_id} contains an invalid IP") from exc
         changed_fields: list[str] = []
         if current_destinations != desired_list:
             changed_fields.append("linked_list.items")
@@ -872,7 +878,12 @@ class LinkedTrafficMatchingListHelper:
         items = payload.get("items")
         if not isinstance(items, list):
             raise RemoteRequestError(f"Linked list {list_id} no longer exposes items[] after update")
-        current = sort_ip_tokens(str(item) for item in items)
+        if not desired_ips and items:
+            raise RemoteRequestError(f"Linked list {list_id} was not restored to an empty list")
+        try:
+            current = sort_ip_tokens(str(item) for item in items)
+        except ValueError as exc:
+            raise RemoteRequestError(f"Linked list {list_id} contains an invalid IP") from exc
         if current != list(desired_ips):
             raise RemoteRequestError(f"Linked list {list_id} was not updated to the expected destinations")
 
@@ -1037,39 +1048,44 @@ class BaseRouteBackend:
         self, endpoint: str, route_record: dict[str, Any], desired_ips: Sequence[str], desired_enabled: bool
     ) -> UpdatePlan:
         destination_path = self._resolve_destination_path(route_record, allow_missing=False)
-        route_payload_raw, current_destinations, route_changed_fields = self._build_route_payload_for_destinations(
-            route_record,
-            desired_ips,
-            allow_missing=False,
-        )
+        current_enabled = route_record.get("enabled") if isinstance(route_record.get("enabled"), bool) else None
         preserve_destinations = not desired_enabled and not desired_ips
-        if preserve_destinations:
-            route_payload_raw = None
-            route_changed_fields = []
-        route_payload: dict[str, Any] | None = route_payload_raw
-        linked_list_id = self._detect_linked_list_id(route_record)
+        route_payload: dict[str, Any] | None = None
+        current_destinations: list[str] = []
+        route_changed_fields: list[str] = []
+        preserved_count = None
+        linked_list_id = None
         linked_list_endpoint = None
         linked_list_payload = None
         linked_list_current_destinations: list[str] = []
         linked_list_changed_fields: list[str] = []
 
         if destination_path == "linked_list.items":
+            linked_list_id = self._detect_linked_list_id(route_record)
             if not linked_list_id:
                 raise UnsupportedRouteShapeError("Route indicates linked_list.items but no linked list ID was found")
-            (
-                linked_list_endpoint,
-                linked_list_payload,
-                linked_list_current_destinations,
-                linked_list_changed_fields,
-            ) = self.linked_lists.build_update(linked_list_id, desired_ips)
-            current_destinations = linked_list_current_destinations
-            route_changed_fields = []
-            if preserve_destinations:
-                linked_list_endpoint = None
-                linked_list_payload = None
-                linked_list_changed_fields = []
+            if not preserve_destinations:
+                (
+                    linked_list_endpoint,
+                    linked_list_payload,
+                    linked_list_current_destinations,
+                    linked_list_changed_fields,
+                ) = self.linked_lists.build_update(linked_list_id, desired_ips)
+                current_destinations = linked_list_current_destinations
+        elif preserve_destinations:
+            # There is no delta to compute. Only a real write needs a rollback snapshot.
+            entries = get_nested(route_record, destination_path)
+            if not isinstance(entries, list):
+                raise UnsupportedRouteShapeError(f"Destination field {destination_path!r} is not a list")
+            if current_enabled is False:
+                preserved_count = len(entries)
+            else:
+                current_destinations = normalize_ip_objects(entries)
+        else:
+            route_payload, current_destinations, route_changed_fields = self._build_route_payload_for_destinations(
+                route_record, desired_ips, allow_missing=False
+            )
 
-        current_enabled = route_record.get("enabled") if isinstance(route_record.get("enabled"), bool) else None
         if current_enabled != desired_enabled:
             if route_payload is None:
                 route_payload = build_route_update_template(route_record)
@@ -1096,28 +1112,44 @@ class BaseRouteBackend:
             linked_list_changed_fields=linked_list_changed_fields,
             linked_list_current_destinations=linked_list_current_destinations,
             raw_route=copy.deepcopy(route_record) if route_payload is not None else None,
+            preserved_destination_count=preserved_count,
         )
 
-    def verify(self, route_id_value: str, desired_ips: Sequence[str], desired_enabled: bool) -> None:
+    def verify(
+        self,
+        route_id_value: str,
+        desired_ips: Sequence[str],
+        desired_enabled: bool,
+        *,
+        verify_destinations: bool | None = None,
+        expected_list_id: str | None = None,
+    ) -> None:
         _, route_record = self.get_route(route_id_value)
         current_enabled = route_record.get("enabled")
         if not isinstance(current_enabled, bool) or current_enabled != desired_enabled:
             raise RemoteRequestError(f"Route {route_label(route_record)!r} did not keep enabled={desired_enabled}")
 
-        if not desired_enabled and not desired_ips:
+        if expected_list_id is not None and self._detect_linked_list_id(route_record) != expected_list_id:
+            raise RemoteRequestError("Route did not keep its linked list identifier")
+        if verify_destinations is None:
+            verify_destinations = bool(desired_enabled or desired_ips)
+        if not verify_destinations:
             return
 
-        if self._resolve_destination_path(route_record, allow_missing=False) == "linked_list.items":
+        path = self._resolve_destination_path(route_record, allow_missing=False)
+        if expected_list_id is not None and path != "linked_list.items":
+            raise RemoteRequestError("Route stopped using the expected linked list")
+        if path == "linked_list.items":
             linked_list_id = self._detect_linked_list_id(route_record)
             if not linked_list_id:
                 raise RemoteRequestError("Linked list route lost its linked list identifier after update")
             self.linked_lists.verify(linked_list_id, desired_ips)
             return
 
-        _, current_destinations, _ = self._build_route_payload_for_destinations(
-            route_record, desired_ips, allow_missing=False
-        )
-        if current_destinations != list(desired_ips):
+        entries = get_nested(route_record, path)
+        if not isinstance(entries, list):
+            raise RemoteRequestError("Route no longer exposes a destination list")
+        if not entries_match_desired_ips(entries, desired_ips) and normalize_ip_objects(entries) != list(desired_ips):
             raise RemoteRequestError(f"Route {route_label(route_record)!r} did not keep the expected destination list")
 
 
@@ -1294,7 +1326,9 @@ def apply_plan(client: UniFiClient, backend: BaseRouteBackend, plan: UpdatePlan)
                 ) from exc
             completed_steps.append(stage)
         current_stage = "verify"
-        backend.verify(plan.route_id, plan.desired_destinations, plan.desired_enabled)
+        backend.verify(
+            plan.route_id, plan.desired_destinations, plan.desired_enabled, expected_list_id=plan.linked_list_id
+        )
     except StopLigaError as exc:
         if isinstance(exc, PartialUpdateError) and "uncertain-write" in exc.completed_stages:
             raise
@@ -1319,7 +1353,17 @@ def apply_plan(client: UniFiClient, backend: BaseRouteBackend, plan: UpdatePlan)
                     client.request(
                         method, endpoint, json_body=payload, expected_statuses=(200, 201, 204), retriable=False
                     )
-                backend.verify(plan.route_id, plan.current_destinations, bool(plan.current_enabled))
+                if plan.current_enabled is None:
+                    raise RemoteRequestError("Cannot verify rollback without the original route state")
+                # An empty original list must be empty again after a write. A linked
+                # list preserved during a schedule close was never read or changed.
+                backend.verify(
+                    plan.route_id,
+                    plan.current_destinations,
+                    plan.current_enabled,
+                    verify_destinations=plan.current_destination_count is not None,
+                    expected_list_id=plan.linked_list_id,
+                )
                 rollback_completed = True
                 log_event(
                     logger,
@@ -1365,7 +1409,7 @@ def summarize_plan(plan: UpdatePlan, feed_snapshot: FeedSnapshot) -> str:
         f"enabled_current={plan.current_enabled}",
         f"enabled_desired={plan.desired_enabled}",
         f"feed_destinations={len(plan.desired_destinations)}",
-        f"current_destinations={len(plan.current_destinations)}",
+        f"current_destinations={plan.current_destination_count}",
     ]
     if plan.route_changed_fields:
         parts.append("route_changes=" + ",".join(plan.route_changed_fields))
@@ -1463,7 +1507,7 @@ class UniFiRouterDriver(RouterDriver):
             desired_enabled=plan.desired_enabled,
             current_enabled=plan.current_enabled,
             desired_destinations=len(plan.desired_destinations),
-            current_destinations=len(plan.current_destinations),
+            current_destinations=plan.current_destination_count,
             invalid_entries=feed_snapshot.invalid_count,
             feed_hash=feed_snapshot.feed_hash,
             destinations_hash=feed_snapshot.destinations_hash,
@@ -1493,7 +1537,7 @@ class UniFiRouterDriver(RouterDriver):
             pending_manual_review=pending_manual_review,
             current_enabled=plan.current_enabled,
             desired_enabled=plan.desired_enabled,
-            current_destinations=len(plan.current_destinations),
+            current_destinations=plan.current_destination_count,
             desired_destinations=len(plan.desired_destinations),
             route_changed_fields=",".join(plan.route_changed_fields) if plan.route_changed_fields else "",
             linked_list_changed_fields=",".join(plan.linked_list_changed_fields)

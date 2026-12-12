@@ -12,6 +12,7 @@ import socket
 import zlib
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import ceil
@@ -36,15 +37,14 @@ from .utils import (
     sort_ip_tokens,
 )
 
-DEFAULT_USER_AGENT = "stopliga/0.1.34"
+DEFAULT_USER_AGENT = "stopliga/0.1.35"
 HAYAHORA_DNS_STATUS_HOST = "blocked.dns.hayahora.futbol"
 HAYAHORA_STATUS_JSON_URL = "https://hayahora.futbol/estado/data.json"
 # Hayahora's canonical JSON feed is historical and keeps growing over time,
 # so keep a larger ceiling here than the generic response limit.
 HAYAHORA_STATUS_MAX_BYTES = 16 * 1024 * 1024
-# Match Hayahora's public site hero logic ("NO"/"SI") as observed in the
-# current frontend bundle on 2026-04-23. This is stricter than treating any
-# single active ISP entry as a global block signal.
+# Global block detection uses the Hayahora thresholds and counts each
+# normalized ISP at most once per IP, independently of destination filtering.
 HAYAHORA_HERO_DESCRIPTION = "Cloudflare"
 HAYAHORA_HERO_MIN_PROVIDER_MATCHES = 3
 HAYAHORA_HERO_MIN_CONFIRMED_IPS = 11
@@ -59,6 +59,7 @@ class _HistoryScan:
     inspected_entries: int
     available_isps: dict[str, str]
     latest_state_at: datetime | None
+    other_providers: dict[str, tuple[str, ...]]
 
 
 class FeedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -97,14 +98,14 @@ def _truthy_state(value: Any) -> bool:
     raise InvalidFeedError(f"Unsupported status value: {value!r}")
 
 
-def _sample_canonical_ip_tokens(values: Any, *, limit: int = 5) -> list[str]:
-    if limit < 1:
-        return []
-    unique = {value for value in values if isinstance(value, str) and value.strip()}
-    return heapq.nsmallest(limit, unique, key=ip_token_sort_key)
+def _sample_canonical_ip_tokens(values: Iterable[str], *, limit: int = 5) -> list[str]:
+    # Callers already supply unique, validated IPs.
+    return heapq.nsmallest(limit, values, key=ip_token_sort_key)
 
 
-def parse_status_payload_value(payload: Any) -> tuple[dict[str, Any], bool]:
+def parse_status_payload_value(
+    payload: Any, *, other_providers: dict[str, tuple[str, ...]] | None = None
+) -> tuple[dict[str, Any], bool]:
     """Parse a decoded status payload defensively."""
 
     if not isinstance(payload, dict):
@@ -116,7 +117,7 @@ def parse_status_payload_value(payload: Any) -> tuple[dict[str, Any], bool]:
         return payload, _truthy_state(payload["blocked"])
     if "state" in payload:
         return payload, _truthy_state(payload["state"])
-    hayahora_status = _parse_hayahora_status_payload(payload)
+    hayahora_status = _parse_hayahora_status_payload(payload, other_providers)
     if hayahora_status is not None:
         return hayahora_status
     raise InvalidFeedError(
@@ -134,13 +135,27 @@ def parse_status_payload(raw_text: str) -> tuple[dict[str, Any], bool]:
     return parse_status_payload_value(payload)
 
 
-def _parse_hayahora_status_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
+def _record_active_provider(providers: dict[str, tuple[str, ...]], ip: str, isp: str | None) -> None:
+    try:
+        token = canonicalize_ip_token(ip)
+    except ValueError:
+        return
+    # Keep even unlabelled IPs for the sentinel rule, but never count an
+    # unknown provider as evidence for the multi-provider threshold.
+    names = providers.setdefault(token, ())
+    if isp and len(names) < HAYAHORA_HERO_MIN_PROVIDER_MATCHES and isp not in names:
+        providers[token] = (*names, isp)
+
+
+def _parse_hayahora_status_payload(
+    payload: dict[str, Any], other_providers: dict[str, tuple[str, ...]] | None = None
+) -> tuple[dict[str, Any], bool] | None:
     data = payload.get("data")
     if not isinstance(data, list):
         return None
 
-    active_cloudflare_counts: dict[str, int] = {}
-    sentinel_hits: set[str] = set()
+    # The scan owns this accumulator. Adding the selected rows is idempotent.
+    providers: dict[str, tuple[str, ...]] = other_providers if other_providers is not None else {}
     for entry in data:
         if not isinstance(entry, dict):
             continue
@@ -160,25 +175,12 @@ def _parse_hayahora_status_payload(payload: dict[str, Any]) -> tuple[dict[str, A
                 continue
             latest_state = _truthy_state(change["state"])
             break
-        if latest_state is None:
-            continue
-        try:
-            normalized_ip = canonicalize_ip_token(ip_value)
-        except ValueError:
-            continue
-        if not latest_state:
-            continue
+        if latest_state:
+            _record_active_provider(providers, ip_value, normalize_hayahora_isp(entry.get("isp")))
 
-        active_cloudflare_counts[normalized_ip] = active_cloudflare_counts.get(normalized_ip, 0) + 1
-        if normalized_ip in HAYAHORA_HERO_SENTINEL_IPS:
-            sentinel_hits.add(normalized_ip)
-
-    active_ip_count = len(active_cloudflare_counts)
-    confirmed_ips = {
-        ip
-        for ip, provider_matches in active_cloudflare_counts.items()
-        if provider_matches >= HAYAHORA_HERO_MIN_PROVIDER_MATCHES
-    }
+    active_ip_count = len(providers)
+    sentinel_hits = HAYAHORA_HERO_SENTINEL_IPS.intersection(providers)
+    confirmed_ips = {ip for ip, names in providers.items() if len(names) >= HAYAHORA_HERO_MIN_PROVIDER_MATCHES}
     confirmed_ip_count = len(confirmed_ips)
     sentinel_pair_blocked = HAYAHORA_HERO_SENTINEL_IPS.issubset(sentinel_hits)
     is_blocked = confirmed_ip_count >= HAYAHORA_HERO_MIN_CONFIRMED_IPS or sentinel_pair_blocked
@@ -195,7 +197,7 @@ def _parse_hayahora_status_payload(payload: dict[str, Any]) -> tuple[dict[str, A
         "sentinelPair": sorted(HAYAHORA_HERO_SENTINEL_IPS),
     }
     if active_ip_count:
-        summarized_payload["activeIpSample"] = _sample_canonical_ip_tokens(active_cloudflare_counts.keys())
+        summarized_payload["activeIpSample"] = _sample_canonical_ip_tokens(providers.keys())
     if confirmed_ip_count:
         summarized_payload["confirmedIpSample"] = _sample_canonical_ip_tokens(confirmed_ips)
     if sentinel_hits:
@@ -361,6 +363,7 @@ def fetch_text(
     max_bytes: int,
     allow_private_hosts: bool = False,
     ca_file: Any = None,
+    history_isp: str | None = None,
     history: Literal[True],
 ) -> _HistoryScan: ...
 
@@ -375,6 +378,7 @@ def fetch_text(
     max_bytes: int,
     allow_private_hosts: bool = False,
     ca_file: Any = None,
+    history_isp: str | None = None,
     history: Literal[False] = False,
 ) -> str: ...
 
@@ -388,12 +392,16 @@ def fetch_text(
     max_bytes: int,
     allow_private_hosts: bool = False,
     ca_file: Any = None,
+    history_isp: str | None = None,
     history: bool = False,
 ) -> str | _HistoryScan:
     """Fetch text or a compact status scan over HTTP(S)."""
 
     logger = logging.getLogger("stopliga.feed")
-    context = make_ssl_context(verify=verify_tls, ca_file=ca_file)
+    try:
+        context = make_ssl_context(verify=verify_tls, ca_file=ca_file)
+    except (OSError, ValueError) as exc:
+        raise NetworkError(f"Unable to initialize feed TLS ({type(exc).__name__})") from None
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=context),
         FeedRedirectHandler(allow_private_hosts=allow_private_hosts),
@@ -417,8 +425,8 @@ def fetch_text(
                         source = LimitedReader(response, max_bytes, response.headers.get("Content-Length"))
                         if response.headers.get("Content-Encoding", "").lower() == "gzip":
                             with gzip.GzipFile(fileobj=source) as compressed:
-                                return _scan_history(LimitedReader(compressed, max_bytes))
-                        return _scan_history(source)
+                                return _scan_history(LimitedReader(compressed, max_bytes), isp=history_isp)
+                        return _scan_history(source, isp=history_isp)
                     except ValueError as exc:
                         raise NetworkError(f"Unable to fetch {safe_url}: {exc}") from exc
                 try:
@@ -523,8 +531,13 @@ def _load_structured_hayahora_status(config: Config) -> _HistoryScan:
         allow_private_hosts=config.feed_allow_private_hosts,
         ca_file=config.feed_ca_file,
         history=True,
+        history_isp=config.hayahora_isp,
     )
-    scan = raw_status_text if isinstance(raw_status_text, _HistoryScan) else _scan_history(raw_status_text)
+    scan = (
+        raw_status_text
+        if isinstance(raw_status_text, _HistoryScan)
+        else _scan_history(raw_status_text, isp=config.hayahora_isp)
+    )
     if isinstance(scan.payload.get("data"), list):
         validate_feed_freshness(scan, config.feed_max_age_seconds)
     elif status_url == HAYAHORA_STATUS_JSON_URL:
@@ -574,13 +587,15 @@ def compact_history(raw_text: Any) -> dict[str, Any]:
     return _scan_history(raw_text, keep_inactive=True).payload
 
 
-def _scan_history(raw_text: Any, *, keep_inactive: bool = False) -> _HistoryScan:
+def _scan_history(raw_text: Any, *, keep_inactive: bool = False, isp: str | None = None) -> _HistoryScan:
     """Retain candidate destinations and the metadata needed to validate all rows."""
     source = io.BytesIO(raw_text.encode("utf-8")) if isinstance(raw_text, str) else raw_text
     entry_keys = {"data.item.ip": "ip", "data.item.isp": "isp", "data.item.description": "description"}
     change_keys = {"data.item.stateChanges.item.state": "state", "data.item.stateChanges.item.timestamp": "timestamp"}
     payload: dict[str, Any] = {}
     entries: list[dict[str, Any]] = []
+    target_isp = normalize_hayahora_isp(isp)
+    other_providers: dict[str, tuple[str, ...]] = {}
     entry: dict[str, Any] = {}
     change: dict[str, Any] = {}
     latest: dict[str, Any] | None = None
@@ -630,16 +645,30 @@ def _scan_history(raw_text: Any, *, keep_inactive: bool = False) -> _HistoryScan
                 inspected_entries += 1
                 if inspected_entries > 100_000:
                     raise InvalidFeedError("Status feed exceeds the 100000-entry safety ceiling")
-                isp = entry.get("isp")
-                if (normalized := normalize_hayahora_isp(isp)) is not None:
-                    available_isps.setdefault(normalized, str(isp).strip())
+                provider = entry.get("isp")
+                normalized = normalize_hayahora_isp(provider)
+                if normalized is not None:
+                    available_isps.setdefault(normalized, str(provider).strip())
                 if latest_stamp is not None and (latest_state_at is None or latest_stamp > latest_state_at):
                     latest_state_at = latest_stamp
                 if not keep_inactive:
                     if latest is None or latest["state"] is False:
                         continue
-                    if isinstance(latest["state"], str) and latest["state"].strip().lower() in _FALSE_STATES:
-                        continue
+                    state = latest["state"]
+                    if isinstance(state, str):
+                        state = state.strip().lower()
+                        if state in _FALSE_STATES:
+                            continue
+                    if target_isp is not None and normalized != target_isp:
+                        # Keep global evidence, not the nested history of other ISPs.
+                        # Unknown states stay in the normal validation path so an
+                        # explicit status field can still take precedence later.
+                        if entry.get("description") != HAYAHORA_HERO_DESCRIPTION:
+                            continue
+                        if state is True or (isinstance(state, str) and state in _TRUE_STATES):
+                            if ip := entry.get("ip"):
+                                _record_active_provider(other_providers, ip, normalized)
+                            continue
                 entry["stateChanges"] = [latest] if latest is not None else []
                 entries.append(entry)
     except (UnicodeError, ijson.JSONError) as exc:
@@ -648,7 +677,7 @@ def _scan_history(raw_text: Any, *, keep_inactive: bool = False) -> _HistoryScan
         raise InvalidFeedError("Status feed must be a JSON object")
     if data_seen:
         payload["data"] = entries
-    return _HistoryScan(payload, inspected_entries, available_isps, latest_state_at)
+    return _HistoryScan(payload, inspected_entries, available_isps, latest_state_at, other_providers)
 
 
 def _summarize_hayahora_active_status(
@@ -823,7 +852,9 @@ def load_feed_snapshot(config: Config) -> FeedSnapshot:
         invalid_entry_policy=config.invalid_entry_policy,
         max_destinations=config.max_destinations,
     )
-    raw_status, is_blocked = parse_status_payload_value(status_payload)
+    raw_status, is_blocked = parse_status_payload_value(
+        status_payload, other_providers=scan.other_providers if scan is not None else None
+    )
     if raw_status is status_payload:
         raw_status = _summarize_hayahora_active_status(
             status_payload,

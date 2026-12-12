@@ -62,6 +62,7 @@ class StopLigaService:
                 log_event(
                     self.logger, logging.WARNING, "state_quarantine_failed", error=quarantine_exc, original_error=exc
                 )
+                raise
             else:
                 log_event(
                     self.logger,
@@ -71,9 +72,6 @@ class StopLigaService:
                     quarantined_to=bad_path,
                     error=exc,
                 )
-            return {}
-        except StateError as exc:
-            log_event(self.logger, logging.WARNING, "state_load_failed", error=exc)
             return {}
 
     def _load_bootstrap_guard(self, legacy_state: dict[str, object] | None = None) -> dict[str, object]:
@@ -327,7 +325,7 @@ class StopLigaService:
                 dry_run=self.config.dry_run,
             )
             reconciliation_pending = False
-            previous_runtime_state: dict[str, object] = {}
+            previous_runtime_state: dict[str, object] | None = None
             mutation_started = False
 
             def journal_before_write() -> None:
@@ -423,7 +421,14 @@ class StopLigaService:
                         if schedule_active
                         else NotificationState()
                     )
-                    if notification_result.has_values:
+                    if notification_result.failures:
+                        log_event(
+                            self.logger,
+                            logging.WARNING,
+                            "notification_failed",
+                            providers=",".join(notification_result.failures),
+                        )
+                    if notification_result.has_updates:
                         for name in notification_result.delivered_providers:
                             acknowledged[name] = result.is_blocked
                             pending.pop(name, None)
@@ -431,13 +436,6 @@ class StopLigaService:
                             "notification_pending": pending,
                             "last_notified_blocked": acknowledged,
                         }
-                        if notification_result.failures:
-                            log_event(
-                                self.logger,
-                                logging.WARNING,
-                                "notification_failed",
-                                providers=",".join(notification_result.failures),
-                            )
                         if notification_result.gotify_message_id is not None:
                             notification_state_payload["last_gotify_message_id"] = notification_result.gotify_message_id
                         if notification_result.ntfy_message_id is not None:
@@ -462,6 +460,7 @@ class StopLigaService:
                 if schedule_active and not self.schedule.is_active():
                     # The previous success cleared the durable marker. The closing update
                     # needs its own marker and must keep any notification acknowledgments.
+                    previous_runtime_state = None
                     previous_runtime_state = self._load_runtime_state()
                     mutation_started = False
                     result = self._run_router_sync(
@@ -490,7 +489,8 @@ class StopLigaService:
                 )
                 return result
             except StopLigaError as exc:
-                if isinstance(exc, ReconciliationRequiredError):
+                # A failed load must never replace a potentially outstanding write journal.
+                if previous_runtime_state is None or isinstance(exc, ReconciliationRequiredError):
                     raise
                 try:
                     self._write_state(

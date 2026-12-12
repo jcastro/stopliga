@@ -154,15 +154,17 @@ def _group_payload(name: str, destinations: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def _route_status(record: dict[str, Any]) -> bool | None:
+def _route_status(record: dict[str, Any]) -> bool:
     value = record.get("status")
-    return value if isinstance(value, bool) else None
+    if not isinstance(value, bool):
+        raise RemoteRequestError("Omada route does not expose a boolean status")
+    return value
 
 
 def _policy_payload_from_route(record: dict[str, Any]) -> dict[str, Any]:
     payload = {
         "name": _normalize_text(record.get("name")) or "",
-        "status": bool(record.get("status")),
+        "status": _route_status(record),
         "protocols": _sorted_ints(record.get("protocols")),
         "backupInterface": bool(record.get("backupInterface")),
         "sourceType": int(record.get("sourceType", OMADA_SOURCE_TYPE_NETWORK)),
@@ -188,7 +190,7 @@ def _policy_payload_from_route(record: dict[str, Any]) -> dict[str, Any]:
 def _normalize_policy_payload(payload: dict[str, Any]) -> dict[str, Any]:
     normalized = {
         "name": _normalize_text(payload.get("name")) or "",
-        "status": bool(payload.get("status")),
+        "status": _route_status(payload),
         "protocols": _sorted_ints(payload.get("protocols")),
         "backupInterface": bool(payload.get("backupInterface")),
         "sourceType": int(payload.get("sourceType", OMADA_SOURCE_TYPE_NETWORK)),

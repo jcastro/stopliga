@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import logging
+import time
 import urllib.error
 from unittest.mock import MagicMock, Mock, patch
 
@@ -26,7 +27,7 @@ from stopliga.errors import (
     StateError,
     UnsupportedRouteShapeError,
 )
-from stopliga.feed import compact_history, fetch_text, load_feed_snapshot, validate_feed_freshness
+from stopliga.feed import _scan_history, compact_history, fetch_text, load_feed_snapshot, validate_feed_freshness
 from stopliga.healthcheck import main as main_healthcheck, write_healthcheck_settings
 from stopliga.models import Config, FeedSnapshot, SiteContext, SyncResult
 from stopliga.notifier import NotificationState
@@ -727,3 +728,244 @@ def test_unifi_records_single_device_guard_before_fallback_creation():
         driver.sync(feed(), {}, guard_writer=guard_writer, guard_clearer=guard_clearer)
     assert backend.create_route.call_count == 2
     guard_clearer.assert_not_called()
+
+
+def test_unreadable_state_blocks_writes_and_preserves_journal(tmp_path):
+    service = StopLigaService(config_in(tmp_path))
+    store = StateStore(service.config.state_file)
+    original = dict(
+        status="applying", partial_failure=True, reconciliation_required=True, last_error_stage="remote-write"
+    )
+    store.write_payload(original)
+    with (
+        patch.object(service.state_store, "load", side_effect=StateError("read failure")),
+        patch("stopliga.service.load_feed_snapshot") as download,
+        patch.object(service, "_run_router_sync") as sync,
+        pytest.raises(StateError, match="read failure"),
+    ):
+        service.run_once()
+    download.assert_not_called()
+    sync.assert_not_called()
+    assert store.load() == original
+
+
+def test_failed_reread_at_schedule_close_preserves_notification_ack(tmp_path):
+    service = StopLigaService(config_in(tmp_path, webhook_url="https://example.invalid/events"))
+    store = StateStore(service.config.state_file)
+    with (
+        patch.object(service.schedule, "is_active", side_effect=[True, True, True, False]),
+        patch.object(service.state_store, "load", side_effect=[{"last_is_blocked": False}, StateError("read failure")]),
+        patch("stopliga.service.load_feed_snapshot", return_value=feed()),
+        patch.object(service, "_run_router_sync", return_value=result()) as sync,
+        patch("stopliga.service.send_notifications", return_value=NotificationState(delivered_providers=("webhook",))),
+        pytest.raises(StateError, match="read failure"),
+    ):
+        service.run_once()
+    sync.assert_called_once()
+    assert store.load()["last_notified_blocked"] == {"webhook": True}
+
+
+def test_disabled_unifi_route_skips_rebuilding_preserved_destinations():
+    backend = V2TrafficRoutesBackend(Mock(config=Config()), SiteContext("default"))
+    route = {"_id": "r", "enabled": False, "description": "StopLiga", "ip_addresses": ["192.0.2.1"]}
+    with (
+        patch("stopliga.routers.unifi.normalize_ip_objects", side_effect=AssertionError("unexpected IP conversion")),
+        patch("stopliga.routers.unifi.build_route_update_template", side_effect=AssertionError("unexpected payload")),
+    ):
+        plan = backend.build_plan("/routes", route, [], False)
+    assert not plan.has_changes
+    assert plan.current_destination_count == 1
+    assert plan.raw_route is None
+
+
+def test_unifi_disables_route_without_reading_or_writing_linked_list():
+    client = Mock(config=Config())
+    backend = V2TrafficRoutesBackend(client, SiteContext("default", "site"))
+    route = dict(_id="r", description="StopLiga", enabled=True, destinationTrafficMatchingListId="g")
+    with (
+        patch.object(backend.linked_lists, "get", side_effect=DiscoveryError("list unavailable")) as read_list,
+        patch.object(backend, "get_route", return_value=("/routes", dict(route, enabled=False))),
+    ):
+        plan = backend.build_plan("/routes", route, [], False)
+        apply_plan(client, backend, plan)
+    read_list.assert_not_called()
+    assert plan.current_destination_count is None
+    client.request.assert_called_once()
+    body = client.request.call_args.kwargs["json_body"]
+    assert body["enabled"] is False
+    assert body["destinationTrafficMatchingListId"] == "g"
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("restore_items", [True, False])
+def test_unifi_verifies_rollback_to_empty_list(linked, restore_items):
+    client = Mock(config=Config())
+    backend = V2TrafficRoutesBackend(client, SiteContext("default", "site"))
+    route = dict(_id="r", description="StopLiga", enabled=False)
+    if linked:
+        route["destinationTrafficMatchingListId"] = "g"
+    else:
+        route["ip_addresses"] = []
+    items = []
+
+    def request(method, endpoint, **kwargs):
+        if linked and endpoint != "/lists/g":
+            raise RemoteRequestError("route rejected")
+        body = kwargs["json_body"]
+        desired = body["items" if linked else "ip_addresses"]
+        if desired or restore_items:
+            items[:] = desired
+        return {}
+
+    def read_route(route_id):
+        # The forward write left the route disabled, triggering rollback.
+        return "/routes", route if linked else dict(route, ip_addresses=list(items))
+
+    client.request.side_effect = request
+    with (
+        patch.object(backend, "get_route", side_effect=read_route),
+        patch.object(
+            backend.linked_lists, "get", return_value=("/lists/g", {"type": "IPV4_ADDRESSES", "items": items})
+        ),
+    ):
+        plan = backend.build_plan("/routes", route, ["192.0.2.1"], True)
+        with pytest.raises(PartialUpdateError) as err:
+            apply_plan(client, backend, plan)
+    assert err.value.rollback_attempted
+    assert bool(items) is not restore_items
+    assert err.value.rollback_completed is restore_items
+    assert StopLigaService._requires_reconciliation(err.value, reconciliation_pending=False) is not restore_items
+
+
+@pytest.mark.parametrize("after_update", [False, True])
+@pytest.mark.parametrize("fields", [{}, {"status": None}, {"status": "false"}, {"status": 0}])
+def test_omada_needs_explicit_confirmation_of_disabled_status(after_update, fields):
+    driver = OmadaRouterDriver(Config(router_type="omada"))
+    client = Mock()
+    driver._client = client
+    driver._client_started = time.monotonic()
+    client.resolve_site.return_value = Mock(site_id="s")
+    client.list_groups.return_value = []
+    route = dict(id="r", name="StopLiga", destinationIds=[], **fields)
+    client.list_policy_routes.side_effect = [[dict(route, status=True) if after_update else route], [route]]
+    with pytest.raises(RemoteRequestError, match="boolean status"):
+        driver.sync(inactive_snapshot(), {}, guard_writer=Mock(), guard_clearer=Mock())
+    assert client.update_policy_route.call_count == int(after_update)
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+@pytest.mark.parametrize(
+    "other_isps,blocked", [(("Orange", "Movistar"), True), ((" digi ", "DiGi"), False), (("Orange", None), False)]
+)
+def test_streaming_isp_filter_counts_distinct_global_providers(compressed, other_isps, blocked):
+    stamp = "2026-04-23T09:30:00Z"
+    rows = [
+        dict(ip=f"192.0.2.{i}", isp=isp, description="Cloudflare", stateChanges=[dict(timestamp=stamp, state=True)])
+        for i in range(1, 12)
+        for isp in ("DIGI", *other_isps)
+    ]
+    body = json.dumps(dict(data=rows, lastUpdate=stamp)).encode()
+    response = io.BytesIO(gzip.compress(body) if compressed else body)
+    response.headers = {"Content-Encoding": "gzip"} if compressed else {}
+    opener = Mock()
+    opener.open.return_value = response
+    with patch("stopliga.feed.urllib.request.build_opener", return_value=opener):
+        snapshot = load_feed_snapshot(Config(hayahora_isp="DIGI"))
+    assert snapshot.raw_line_count == 33
+    assert len(snapshot.destinations) == 11
+    assert snapshot.desired_enabled is blocked
+    assert snapshot.raw_status["confirmedIpCount"] == (11 if blocked else 0)
+
+
+def test_filtered_scan_drops_other_destinations_but_keeps_global_sentinels():
+    stamp = "2026-04-23T09:30:00Z"
+    rows = [
+        dict(ip=ip, isp=isp, description="Cloudflare", stateChanges=[dict(timestamp=stamp, state=True)])
+        for ip, isp in (("192.0.2.1", "DIGI"), ("188.114.96.5", "Orange"), ("188.114.97.5", "Orange"))
+    ]
+    scan = _scan_history(json.dumps(dict(data=rows, lastUpdate=stamp)), isp="DIGI")
+    assert scan.payload["data"] == rows[:1]
+    with patch("stopliga.feed.fetch_text", return_value=scan):
+        snapshot = load_feed_snapshot(Config(hayahora_isp="DIGI"))
+    assert snapshot.destinations == ["192.0.2.1"]
+    assert snapshot.raw_status["sentinelPairBlocked"] is True
+    assert snapshot.desired_enabled
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_feed_ca_rotation_fails_one_cycle_without_stopping_loop(tmp_path, missing):
+    ca = tmp_path / "ca.pem"
+    ca.touch()
+    service = StopLigaService(config_in(tmp_path, feed_ca_file=ca, run_mode="loop"))
+    if missing:
+        ca.unlink()
+    stop = Mock()
+    stop.is_set.return_value = False
+    stop.wait.return_value = True
+    with patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network call")):
+        service.run_loop(stop)
+    stop.wait.assert_called_once()
+    assert service.state_store.load()["status"] == "error"
+    assert not service.state_store.healthcheck(900)[0]
+
+
+@pytest.mark.parametrize("host", ["example.invalid:99999", "example.invalid:0", "[::1", "example.invalid:abc"])
+@pytest.mark.parametrize("field", ["status_url", "ip_list_url"])
+def test_invalid_feed_authority_rejected_at_configuration(field, host):
+    config = Config(**{field: f"https://{host}/sensitive/path"})
+    with pytest.raises(ConfigError, match=field) as err:
+        validate_config(config, validate_connection=False)
+    assert "sensitive" not in str(err.value)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_only_acknowledgements_need_a_second_notification_state_write(tmp_path, delivered):
+    service = StopLigaService(config_in(tmp_path, webhook_url="https://example.invalid/events"))
+    store = service.state_store
+    store.write_payload({"last_is_blocked": False})
+    with (
+        patch.object(service, "_run_router_sync", return_value=result()),
+        patch("stopliga.service.load_feed_snapshot", return_value=feed()),
+        patch("stopliga.notifier._post_webhook", side_effect=None if delivered else NetworkError("offline")) as post,
+        patch.object(store, "write", wraps=store.write) as writes,
+    ):
+        service.run_once()
+        assert store.load()["notification_pending"] == ({} if delivered else {"webhook": True})
+        assert writes.call_count == (2 if delivered else 1)
+        writes.reset_mock()
+        service.run_once()
+    assert writes.call_count == 1
+    assert post.call_count == (1 if delivered else 2)
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_unifi_invalid_ip_after_rollback_cannot_confirm_empty_list(linked):
+    client = Mock(config=Config())
+    backend = V2TrafficRoutesBackend(client, SiteContext("default", "site"))
+    route = dict(_id="r", enabled=False, description="StopLiga")
+    if linked:
+        route["destinationTrafficMatchingListId"] = "g"
+    else:
+        route["ip_addresses"] = ["invalid"]
+    with (
+        patch.object(backend, "get_route", return_value=("/routes", route)),
+        patch.object(backend.linked_lists, "get", return_value=("/lists/g", {"items": ["invalid"]})),
+        pytest.raises((UnsupportedRouteShapeError, RemoteRequestError)),
+    ):
+        backend.verify("r", [], False, verify_destinations=True)
+
+
+def test_unifi_failed_disable_can_restore_enabled_route_without_reading_preserved_list():
+    client = Mock(config=Config())
+    backend = V2TrafficRoutesBackend(client, SiteContext("default", "site"))
+    route = dict(_id="r", description="StopLiga", enabled=True, destinationTrafficMatchingListId="g")
+    with (
+        patch.object(backend.linked_lists, "get", side_effect=DiscoveryError("list unavailable")) as read_list,
+        patch.object(backend, "get_route", return_value=("/routes", route)),
+    ):
+        plan = backend.build_plan("/routes", route, [], False)
+        with pytest.raises(PartialUpdateError) as err:
+            apply_plan(client, backend, plan)
+    assert err.value.rollback_completed
+    assert client.request.call_count == 2
+    read_list.assert_not_called()

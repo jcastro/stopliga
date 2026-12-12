@@ -208,7 +208,7 @@ docker run -d \
   --env-file .env \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/config:/config:ro" \
-  ghcr.io/jcastro/stopliga:0.1.34
+  ghcr.io/jcastro/stopliga:0.1.35
 ```
 
 The `/config` mount is optional.
@@ -228,13 +228,19 @@ or `state`) can still use `STOPLIGA_IP_LIST_URL`; custom DNS status feeds are
 supported too. `strict_feed_consistency` rejects an active legacy status with an
 empty TXT list. These legacy feeds have no history freshness guarantee.
 
+If a custom feed CA file becomes unavailable, the current cycle fails and
+loop mode retries on the next poll. StopLiga checks the configured feed URL
+ports at startup.
+
 Before a router write, StopLiga persists an in-progress marker. If a process dies
 or a write outcome cannot be confirmed, new writes stop and healthcheck fails.
 Inspect the exact managed route/rule, its destinations and pending bootstrap
 review first. After reconciling the router, stop StopLiga, back up `state.json`,
 clear its `reconciliation_required` flag and restart. Preserve
 `bootstrap_guard.json`; it records any manual review still required. Readback
-verifies successful updates and completed rollbacks. `--dry-run` preserves
+verifies successful updates and completed rollbacks, including empty destination
+lists. If an existing state file cannot be read, fix its permissions or storage
+and restart StopLiga. The unreadable file is preserved. `--dry-run` preserves
 applied state, bootstrap review and pending notification acknowledgments.
 
 ## Notifications
@@ -372,6 +378,13 @@ STOPLIGA_HAYAHORA_ISP=DIGI
 ```
 
 If `STOPLIGA_HAYAHORA_ISP` is unset, StopLiga includes active entries for all ISPs in the Hayahora payload.
+
+With an ISP filter, StopLiga discards other operators' destination rows while
+reading the feed. All operators still contribute to global block detection.
+When there is no explicit status, the Cloudflare threshold requires 11 IPs
+reported by at least three distinct operators each. Case and whitespace
+differences in an operator name are ignored. The two sentinel IPs can still
+indicate blocking independently.
 
 The lookback window defaults to 24 hours. Most users should leave it as-is, but it can be adjusted:
 

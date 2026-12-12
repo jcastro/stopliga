@@ -17,7 +17,7 @@ from .models import Config, SyncResult
 from .state import utcnow_iso
 from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
 
-DEFAULT_USER_AGENT = "stopliga/0.1.34"
+DEFAULT_USER_AGENT = "stopliga/0.1.35"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
@@ -63,9 +63,9 @@ class NotificationState:
     telegram_chat_id: str | None = None
 
     @property
-    def has_values(self) -> bool:
+    def has_updates(self) -> bool:
         return (
-            bool(self.delivered_providers or self.failures)
+            bool(self.delivered_providers)
             or self.gotify_message_id is not None
             or self.ntfy_message_id is not None
             or self.telegram_message_id is not None

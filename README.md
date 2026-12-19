@@ -84,6 +84,7 @@ Advanced UniFi bootstrap overrides (most users can ignore these):
 - Set only `STOPLIGA_VPN_NAME` to pick the VPN Client network explicitly and still target all clients.
 - Set `STOPLIGA_VPN_NAME` and `STOPLIGA_TARGETS` together to limit the route to specific clients.
 - `STOPLIGA_TARGETS` accepts client hostnames, display names or MAC addresses. It does not accept network names.
+- `STOPLIGA_UNIFI_ROUTE_BACKEND` selects the traffic-route API: `auto` (default), `v2`, or `legacy`. `auto` tries the v2 `trafficroutes` API first and falls back to legacy `rest/trafficroute`. Use `v2` to skip the legacy collection on controllers that no longer expose it.
 
 ### Omada
 

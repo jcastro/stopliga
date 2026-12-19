@@ -44,6 +44,8 @@ verify_tls = false
 [unifi]
 # Keep the API key in .env if possible.
 # api_key = "replace-me"
+# Traffic-route API: auto (default), v2, or legacy.
+# route_backend = "auto"
 
 [omada]
 # Uncomment and fill these if backend = "omada".

@@ -12,6 +12,7 @@ InvalidEntryPolicy = Literal["fail", "ignore"]
 LegacyFirewallBackend = Literal["unifi", "opnsense"]
 RouterType = Literal["unifi", "omada", "opnsense"]
 OmadaTargetType = Literal["wan", "vpn"]
+UniFiRouteBackend = Literal["auto", "v2", "legacy"]
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class Config:
     hayahora_lookback_hours: int = 24
     unifi_verify_tls: bool = True
     unifi_ca_file: Path | None = None
+    unifi_route_backend: UniFiRouteBackend = "auto"
     opnsense_host: str | None = None
     opnsense_api_key: str | None = None
     opnsense_api_secret: str | None = None

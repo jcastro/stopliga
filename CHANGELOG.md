@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Allow forcing the UniFi traffic-route API with `STOPLIGA_UNIFI_ROUTE_BACKEND=auto|v2|legacy`.
+- Treat a legacy `rest/trafficroute` listing that returns `400 api.err.InvalidObject` as an absent collection, so auto discovery can keep using the v2 API on controllers that dropped the legacy resource.
+
 ## 0.1.35 — 2026-12-12
 
 - Stop before writing to the router if the saved state cannot be read. Preserve the journal and pending notification acknowledgements for recovery.

@@ -38,6 +38,8 @@ from stopliga.routers.unifi import (
     UniFiRouterDriver,
     V2TrafficRoutesBackend,
     apply_plan,
+    available_backends,
+    choose_create_backend,
     choose_existing_route_backend,
 )
 from stopliga.service import StopLigaService
@@ -588,6 +590,57 @@ def test_unifi_still_reads_legacy_routes_when_v2_is_unsupported():
             "/legacy/routes",
             expected,
         )
+
+
+def test_unifi_auto_skips_legacy_when_unknown_rest_collection_returns_invalid_object():
+    client = Mock()
+    primary = Mock(backend_name="v2-trafficroutes")
+    primary.list_routes.return_value = "/v2/trafficroutes", []
+    legacy = Mock(backend_name="legacy-rest-trafficroute")
+    legacy.list_routes.side_effect = HTTPStatusError(
+        400,
+        'GET /proxy/network/api/s/default/rest/trafficroute returned 400: {"meta":{"rc":"error","msg":"api.err.InvalidObject"}}',
+    )
+    with patch("stopliga.routers.unifi.available_backends", return_value=[primary, legacy]):
+        assert choose_create_backend(client, SiteContext("default")) is primary
+
+
+def test_unifi_does_not_treat_an_unrelated_legacy_400_as_absence():
+    client = Mock()
+    primary = Mock(backend_name="v2-trafficroutes")
+    primary.list_routes.return_value = "/v2/trafficroutes", []
+    legacy = Mock(backend_name="legacy-rest-trafficroute")
+    legacy.list_routes.side_effect = HTTPStatusError(400, "GET /rest/trafficroute returned 400: api.err.Invalid")
+    with patch("stopliga.routers.unifi.available_backends", return_value=[primary, legacy]):
+        with pytest.raises(DiscoveryError, match="api.err.Invalid"):
+            choose_create_backend(client, SiteContext("default"))
+
+
+def test_unifi_does_not_treat_v2_invalid_object_as_absence():
+    client = Mock()
+    primary = Mock(backend_name="v2-trafficroutes")
+    primary.list_routes.side_effect = HTTPStatusError(
+        400, "GET /v2/api/site/default/trafficroutes returned 400: api.err.InvalidObject"
+    )
+    legacy = Mock(backend_name="legacy-rest-trafficroute")
+    with patch("stopliga.routers.unifi.available_backends", return_value=[primary, legacy]):
+        with pytest.raises(DiscoveryError, match="v2-trafficroutes"):
+            choose_create_backend(client, SiteContext("default"))
+    legacy.list_routes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("selected", "expected"),
+    [
+        ("auto", ["v2-trafficroutes", "legacy-rest-trafficroute"]),
+        ("v2", ["v2-trafficroutes"]),
+        ("legacy", ["legacy-rest-trafficroute"]),
+    ],
+)
+def test_unifi_route_backend_selection_limits_discovery(selected, expected):
+    client = Mock(config=Config(unifi_route_backend=selected))
+    names = [backend.backend_name for backend in available_backends(client, SiteContext("default"))]
+    assert names == expected
 
 
 def test_interrupted_scheduled_close_keeps_pending_write_and_notification_ack(tmp_path):

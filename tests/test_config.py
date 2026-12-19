@@ -145,6 +145,73 @@ site = "default"
         self.assertEqual(config.telegram_bot_token, "123456:test-token")
         self.assertEqual(config.telegram_chat_id, "2165833")
 
+    def test_unifi_route_backend_defaults_to_auto(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        config = load_config(
+            args,
+            {
+                "UNIFI_HOST": "10.0.0.2",
+                "UNIFI_API_KEY": "test-api-key",
+            },
+        )
+        self.assertEqual(config.unifi_route_backend, "auto")
+
+    def test_unifi_route_backend_loads_from_environment_and_cli(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["--unifi-route-backend", "legacy"])
+        config = load_config(
+            args,
+            {
+                "UNIFI_HOST": "10.0.0.2",
+                "UNIFI_API_KEY": "test-api-key",
+                "STOPLIGA_UNIFI_ROUTE_BACKEND": "v2",
+            },
+        )
+        self.assertEqual(config.unifi_route_backend, "legacy")
+
+        args = parser.parse_args([])
+        config = load_config(
+            args,
+            {
+                "UNIFI_HOST": "10.0.0.2",
+                "UNIFI_API_KEY": "test-api-key",
+                "STOPLIGA_UNIFI_ROUTE_BACKEND": "V2",
+            },
+        )
+        self.assertEqual(config.unifi_route_backend, "v2")
+
+    def test_invalid_unifi_route_backend_is_rejected(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        with self.assertRaises(ConfigError):
+            load_config(
+                args,
+                {
+                    "UNIFI_HOST": "10.0.0.2",
+                    "UNIFI_API_KEY": "test-api-key",
+                    "STOPLIGA_UNIFI_ROUTE_BACKEND": "classic",
+                },
+            )
+
+    def test_unifi_route_backend_is_rejected_for_other_routers(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args([])
+        with self.assertRaises(ConfigError):
+            load_config(
+                args,
+                {
+                    "STOPLIGA_BACKEND": "omada",
+                    "STOPLIGA_OMADA_BASE_URL": "https://omada.example:8043",
+                    "STOPLIGA_OMADA_CLIENT_ID": "id",
+                    "STOPLIGA_OMADA_CLIENT_SECRET": "secret",
+                    "STOPLIGA_OMADA_OMADAC_ID": "cid",
+                    "STOPLIGA_OMADA_TARGET_TYPE": "vpn",
+                    "STOPLIGA_OMADA_TARGET": "WG Main",
+                    "STOPLIGA_UNIFI_ROUTE_BACKEND": "v2",
+                },
+            )
+
     def test_hayahora_isp_filter_loads_from_environment(self) -> None:
         parser = build_parser()
         args = parser.parse_args([])

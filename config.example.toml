@@ -69,6 +69,8 @@ verify_tls = false
 
 [notifications]
 # Optional. Most users can ignore this section.
+# Notification language: en (default) or es (castellano)
+# language = "es"
 #
 # Gotify
 # gotify_url = "https://gotify.example.com"

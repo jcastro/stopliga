@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.36 — 2026-12-20
 
+- Add Spanish startup and block status notifications for Telegram, Gotify, ntfy and webhooks with `STOPLIGA_LANGUAGE=es`, `--language es` or `[notifications] language = "es"` in TOML. English remains the default. Structured webhook fields stay unchanged (#26).
 - Allow forcing the UniFi traffic-route API with `STOPLIGA_UNIFI_ROUTE_BACKEND=auto|v2|legacy`. When changing APIs, verify the saved route ID before creating or modifying a route or reporting an inactive sync.
 
 ## 0.1.35 — 2026-12-12

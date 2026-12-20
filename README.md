@@ -215,7 +215,7 @@ docker run -d \
   --env-file .env \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/config:/config:ro" \
-  ghcr.io/jcastro/stopliga:0.1.35
+  ghcr.io/jcastro/stopliga:0.1.36
 ```
 
 The `/config` mount is optional.
@@ -258,6 +258,14 @@ StopLiga can also notify through:
 - ntfy
 - Telegram
 - a generic JSON webhook (for Home Assistant, Node-RED, n8n or your own endpoint)
+
+Set `STOPLIGA_LANGUAGE=es` for Spanish startup and block status messages on
+all four channels. English (`en`) is the default. You can also set
+`language = "es"` under `[notifications]` in TOML or use `--language es`.
+The CLI takes precedence over the environment, then TOML. For example, a new
+block is reported as `Estado del bloqueo: INACTIVO -> ACTIVO`. Only the
+human-readable webhook `title` and `message` are localized. Structured fields
+such as `event`, `destination_scope` and `is_blocked` keep their existing format.
 
 When notifications are configured and StopLiga runs in `loop` mode, it sends a startup test message once when the service begins so you can verify delivery without waiting for the next route change.
 

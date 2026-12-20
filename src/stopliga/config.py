@@ -17,6 +17,7 @@ from .feed_policy import validate_feed_url as _validate_feed_url
 from .models import (
     Config,
     InvalidEntryPolicy,
+    NotificationLanguage,
     OmadaTargetType,
     RouterType,
     RunMode,
@@ -111,6 +112,13 @@ def _validate_host(host: str, *, field_name: str) -> None:
             raise ConfigError(f"{field_name} is not a valid hostname: {candidate!r}")
     else:
         return
+
+
+def _normalize_language(value: Any) -> NotificationLanguage:
+    normalized = value.strip().lower() if isinstance(value, str) else None
+    if normalized not in get_args(NotificationLanguage):
+        raise ConfigError(f"language must be one of {', '.join(get_args(NotificationLanguage))}")
+    return cast(NotificationLanguage, normalized)
 
 
 def _normalize_unifi_route_backend(value: Any) -> UniFiRouteBackend:
@@ -329,6 +337,7 @@ def load_config_file(path: Path | None) -> dict[str, Any]:
         "vpn_name": bootstrap.get("vpn_name"),
         "target_clients": bootstrap.get("target_clients"),
         "dump_payloads_on_error": app.get("dump_payloads_on_error"),
+        "language": notifications.get("language"),
         "gotify_url": notifications.get("gotify_url"),
         "gotify_token": notifications.get("gotify_token"),
         "gotify_priority": notifications.get("gotify_priority"),
@@ -453,6 +462,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--telegram-topic-id", type=int, default=None, help="Telegram forum topic id")
     parser.add_argument("--webhook-url", default=None, help="Generic JSON webhook URL")
     parser.add_argument("--webhook-token", default=None, help="Bearer token for the generic webhook")
+    parser.add_argument(
+        "--language",
+        choices=get_args(NotificationLanguage),
+        type=str.lower,
+        help="Notification language (en: English, es: Spanish)",
+    )
     parser.add_argument("--notification-timeout", type=float, default=None, help="Notification HTTP timeout in seconds")
     parser.add_argument("--notification-retries", type=int, default=None, help="Notification retry count")
 
@@ -1106,6 +1121,9 @@ def load_config(args: argparse.Namespace, environ: Mapping[str, str] | None = No
         )
         if telegram_topic_id_raw is not None
         else None,
+        language=_normalize_language(
+            _first(args.language, _env_value(env, "STOPLIGA_LANGUAGE"), file_cfg.get("language"), DEFAULTS.language)
+        ),
         notification_timeout=_parse_float(
             _first(
                 args.notification_timeout,
@@ -1267,6 +1285,8 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("STOPLIGA_TARGETS requires STOPLIGA_VPN_NAME")
     if config.router_type != "unifi" and (config.vpn_name or config.target_clients):
         raise ConfigError("STOPLIGA_VPN_NAME and STOPLIGA_TARGETS are UniFi-only bootstrap options")
+    if config.language not in get_args(NotificationLanguage):
+        raise ConfigError(f"language must be one of {', '.join(get_args(NotificationLanguage))}")
     if config.unifi_route_backend not in get_args(UniFiRouteBackend):
         raise ConfigError(
             f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}, "

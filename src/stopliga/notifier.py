@@ -13,11 +13,11 @@ from urllib.parse import urlparse, urlunparse
 
 from .errors import NetworkError, NotificationDeliveryError, StopLigaError
 from .logging_utils import log_event
-from .models import Config, SyncResult
+from .models import Config, NotificationLanguage, SyncResult
 from .state import utcnow_iso
 from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
 
-DEFAULT_USER_AGENT = "stopliga/0.1.35"
+DEFAULT_USER_AGENT = "stopliga/0.1.36"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
@@ -293,7 +293,9 @@ def _webhook_request_config(config: Config) -> ProviderRequestConfig:
     )
 
 
-def _blocked_label(is_blocked: bool) -> str:
+def _blocked_label(is_blocked: bool, language: NotificationLanguage) -> str:
+    if language == "es":
+        return "ACTIVO" if is_blocked else "INACTIVO"
     return "ACTIVE" if is_blocked else "INACTIVE"
 
 
@@ -316,15 +318,39 @@ def _destination_scope_label(config: Config) -> str:
     return f"ISP: all active ISPs / last {config.hayahora_lookback_hours}h"
 
 
-def _block_status_changed(result: SyncResult, previous_state: dict[str, object]) -> bool:
-    previous_blocked = previous_state.get("last_is_blocked")
-    return isinstance(previous_blocked, bool) and previous_blocked != result.is_blocked
+def _display_scope(config: Config) -> str:
+    # The webhook's destination_scope field is part of the existing API.
+    if config.language == "en":
+        return _destination_scope_label(config)
+    hours = config.hayahora_lookback_hours
+    period = "última hora" if hours == 1 else f"últimas {hours} horas"
+    operators = config.hayahora_isp or "todos los operadores activos"
+    return f"{operators} · {period}"
 
 
 def build_startup_notification_message(config: Config) -> str | None:
     providers = _configured_notification_providers(config)
     if not providers:
         return None
+
+    if config.language == "es":
+        controller = {"unifi": "UniFi", "omada": "Omada", "opnsense": "OPNsense"}[config.router_type]
+        mode = "continuo" if config.run_mode == "loop" else "una sola ejecución"
+        return "\n".join(
+            [
+                "🛡️ StopLiga",
+                "✅ StopLiga arrancado",
+                "",
+                "El servicio se ha iniciado correctamente.",
+                f"- Ruta: {config.route_name}",
+                f"- Controlador: {controller}",
+                f"- Modo: {mode}",
+                f"- Alcance: {_display_scope(config)}",
+                f"- Canales: {', '.join(providers)}",
+                "",
+                "Si recibes este mensaje, las notificaciones funcionan.",
+            ]
+        )
 
     return "\n".join(
         [
@@ -352,39 +378,43 @@ def build_notification_message(
     include_destinations: bool = True,
 ) -> str | None:
     changes: list[str] = []
-
+    spanish = config.language == "es"
+    status = _blocked_label(result.is_blocked, config.language)
     previous_blocked = previous_state.get("last_is_blocked")
-    if include_block_status:
-        if isinstance(previous_blocked, bool) and previous_blocked != result.is_blocked:
-            changes.append(
-                f"- 🚦 Block status: {_blocked_label(previous_blocked)} -> {_blocked_label(result.is_blocked)}"
-            )
-        elif not isinstance(previous_blocked, bool):
-            changes.append(f"- 🚦 Block status: {_blocked_label(result.is_blocked)}")
+    if include_block_status and (not isinstance(previous_blocked, bool) or previous_blocked != result.is_blocked):
+        transition = status
+        if isinstance(previous_blocked, bool):
+            transition = f"{_blocked_label(previous_blocked, config.language)} -> {status}"
+        status_label = "Estado del bloqueo" if spanish else "Block status"
+        changes.append(f"- 🚦 {status_label}: {transition}")
 
     if include_destinations and (result.added_destinations or result.removed_destinations):
         parts: list[str] = []
-        if result.added_destinations:
-            parts.append(f"+{result.added_destinations} added")
-        if result.removed_destinations:
-            parts.append(f"-{result.removed_destinations} removed")
-        changes.append(f"- 🌐 Destinations: {', '.join(parts)}")
+        if added := result.added_destinations:
+            label = ("añadido" if added == 1 else "añadidos") if spanish else "added"
+            parts.append(f"+{added} {label}")
+        if removed := result.removed_destinations:
+            label = ("eliminado" if removed == 1 else "eliminados") if spanish else "removed"
+            parts.append(f"-{removed} {label}")
+        destinations = "Destinos" if spanish else "Destinations"
+        changes.append(f"- 🌐 {destinations}: {', '.join(parts)}")
 
     if not changes:
         return None
 
+    indicator = "🔴" if result.is_blocked else "🟢"
     return "\n".join(
         [
             "🛡️ StopLiga",
-            f"📍 Route: {result.route_name}",
+            f"📍 {'Ruta' if spanish else 'Route'}: {result.route_name}",
             "",
-            "Changes detected:",
+            "Cambios detectados:" if spanish else "Changes detected:",
             *changes,
             "",
-            "Current state:",
-            f"- {'🔴' if result.is_blocked else '🟢'} Blocking: {_blocked_label(result.is_blocked)}",
-            f"- 🎯 Destination scope: {_destination_scope_label(config)}",
-            f"- 📦 Desired destinations: {result.desired_destinations}",
+            "Estado actual:" if spanish else "Current state:",
+            f"- {indicator} {'Bloqueo' if spanish else 'Blocking'}: {status}",
+            f"- 🎯 {'Alcance' if spanish else 'Destination scope'}: {_display_scope(config)}",
+            f"- 📦 {'Destinos previstos' if spanish else 'Desired destinations'}: {result.desired_destinations}",
         ]
     )
 
@@ -565,7 +595,7 @@ def send_startup_notification(config: Config) -> None:
 
     _send_notification_message(
         config,
-        title="StopLiga Startup",
+        title="StopLiga arrancado" if config.language == "es" else "StopLiga Startup",
         message=message,
         event={
             "event": "startup",

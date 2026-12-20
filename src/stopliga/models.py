@@ -12,6 +12,7 @@ InvalidEntryPolicy = Literal["fail", "ignore"]
 LegacyFirewallBackend = Literal["unifi", "opnsense"]
 RouterType = Literal["unifi", "omada", "opnsense"]
 OmadaTargetType = Literal["wan", "vpn"]
+UniFiRouteBackend = Literal["auto", "v2", "legacy"]
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ class Config:
     webhook_verify_tls: bool | None = None
     webhook_ca_file: Path | None = None
     webhook_allow_plain_http: bool = False
+    unifi_route_backend: UniFiRouteBackend = "auto"
 
     def __post_init__(self) -> None:
         resolved_router_type = self.router_type

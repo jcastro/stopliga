@@ -20,6 +20,7 @@ from .models import (
     OmadaTargetType,
     RouterType,
     RunMode,
+    UniFiRouteBackend,
 )
 
 
@@ -110,6 +111,13 @@ def _validate_host(host: str, *, field_name: str) -> None:
             raise ConfigError(f"{field_name} is not a valid hostname: {candidate!r}")
     else:
         return
+
+
+def _normalize_unifi_route_backend(value: Any) -> UniFiRouteBackend:
+    normalized = value.strip().lower() if isinstance(value, str) else None
+    if normalized not in get_args(UniFiRouteBackend):
+        raise ConfigError(f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}")
+    return cast(UniFiRouteBackend, normalized)
 
 
 def _normalize_destination_field(value: Any) -> str:
@@ -291,6 +299,7 @@ def load_config_file(path: Path | None) -> dict[str, Any]:
         "hayahora_lookback_hours": feeds.get("hayahora_lookback_hours"),
         "unifi_verify_tls": unifi.get("verify_tls"),
         "unifi_ca_file": unifi.get("ca_file"),
+        "unifi_route_backend": unifi.get("route_backend"),
         "opnsense_host": opnsense.get("host"),
         "opnsense_api_key": opnsense.get("api_key"),
         "opnsense_api_secret": opnsense.get("api_secret"),
@@ -392,6 +401,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default=None, help="State file path")
     parser.add_argument("--lock-file", default=None, help="Lock file path")
     parser.add_argument("--ca-file", dest="unifi_ca_file", default=None, help="CA bundle for UniFi TLS")
+    parser.add_argument(
+        "--unifi-route-backend",
+        dest="unifi_route_backend",
+        choices=get_args(UniFiRouteBackend),
+        default=None,
+        help="UniFi traffic-route API: auto, v2, or legacy",
+    )
     parser.add_argument("--omada-ca-file", default=None, help="CA bundle for Omada TLS")
     parser.add_argument(
         "--vpn-name",
@@ -822,6 +838,15 @@ def load_config(args: argparse.Namespace, environ: Mapping[str, str] | None = No
             field_name="unifi_verify_tls",
         ),
         unifi_ca_file=_parse_path(value, field_name="unifi_ca_file") if (value := unifi_ca_file) else None,
+        unifi_route_backend=_normalize_unifi_route_backend(
+            _first(
+                args.unifi_route_backend,
+                _env_value(env, "STOPLIGA_UNIFI_ROUTE_BACKEND"),
+                _env_value(env, "UNIFI_ROUTE_BACKEND"),
+                file_cfg.get("unifi_route_backend"),
+                DEFAULTS.unifi_route_backend,
+            )
+        ),
         opnsense_host=_first(_env_value(env, "OPNSENSE_HOST"), file_cfg.get("opnsense_host"), DEFAULTS.opnsense_host),
         opnsense_api_key=_first(
             _env_secret_first(
@@ -1242,6 +1267,13 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("STOPLIGA_TARGETS requires STOPLIGA_VPN_NAME")
     if config.router_type != "unifi" and (config.vpn_name or config.target_clients):
         raise ConfigError("STOPLIGA_VPN_NAME and STOPLIGA_TARGETS are UniFi-only bootstrap options")
+    if config.unifi_route_backend not in get_args(UniFiRouteBackend):
+        raise ConfigError(
+            f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}, "
+            f"not {config.unifi_route_backend!r}"
+        )
+    if config.router_type != "unifi" and config.unifi_route_backend != DEFAULTS.unifi_route_backend:
+        raise ConfigError("STOPLIGA_UNIFI_ROUTE_BACKEND is a UniFi-only option")
     if bool(config.gotify_url) != bool(config.gotify_token):
         raise ConfigError("Gotify notifications require both STOPLIGA_GOTIFY_URL and STOPLIGA_GOTIFY_TOKEN")
     if bool(config.ntfy_url) != bool(config.ntfy_topic):

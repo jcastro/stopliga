@@ -1174,7 +1174,13 @@ class LegacyTrafficRouteRestBackend(BaseRouteBackend):
 
 
 def available_backends(client: UniFiClient, site_context: SiteContext) -> list[BaseRouteBackend]:
-    return [V2TrafficRoutesBackend(client, site_context), LegacyTrafficRouteRestBackend(client, site_context)]
+    backends: list[BaseRouteBackend] = []
+    selected = client.config.unifi_route_backend
+    if selected in ("auto", "v2"):
+        backends.append(V2TrafficRoutesBackend(client, site_context))
+    if selected in ("auto", "legacy"):
+        backends.append(LegacyTrafficRouteRestBackend(client, site_context))
+    return backends
 
 
 def _discover_route(
@@ -1692,6 +1698,22 @@ class UniFiRouterDriver(RouterDriver):
         bootstrap_target_macs: tuple[str, ...] = ()
 
         backend, endpoint, route_record = _discover_route(client, site_context, self.config.route_name)
+        # A forced API can have a different inventory. In that case neither a
+        # successful no-op nor a new route would account for the original one.
+        last_backend = previous_guard.get("last_backend")
+        last_id = previous_guard.get("last_route_id")
+        if (
+            last_backend in (V2TrafficRoutesBackend.backend_name, LegacyTrafficRouteRestBackend.backend_name)
+            and last_backend != backend.backend_name
+            and isinstance(last_id, str)
+            and last_id
+            and (route_record is None or route_id(route_record) != last_id)
+        ):
+            raise DiscoveryError(
+                f"UniFi route API changed from {last_backend} to {backend.backend_name}, "
+                "but the original route could not be confirmed. Restore the previous API "
+                "or verify the route on the controller before migrating."
+            )
         if route_record is None:
             if not feed_snapshot.desired_enabled and not feed_snapshot.destinations:
                 log_event(

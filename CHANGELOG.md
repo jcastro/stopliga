@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Allow forcing the UniFi traffic-route API with `STOPLIGA_UNIFI_ROUTE_BACKEND=auto|v2|legacy`. When changing APIs, verify the saved route ID before creating or modifying a route or reporting an inactive sync.
+
 ## 0.1.35 — 2026-12-12
 
 - Stop before writing to the router if the saved state cannot be read. Preserve the journal and pending notification acknowledgements for recovery.

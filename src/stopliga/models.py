@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 
 RunMode = Literal["once", "loop"]
+NotificationLanguage = Literal["en", "es"]
 InvalidEntryPolicy = Literal["fail", "ignore"]
 LegacyFirewallBackend = Literal["unifi", "opnsense"]
 RouterType = Literal["unifi", "omada", "opnsense"]
@@ -100,6 +101,7 @@ class Config:
     webhook_ca_file: Path | None = None
     webhook_allow_plain_http: bool = False
     unifi_route_backend: UniFiRouteBackend = "auto"
+    language: NotificationLanguage = "en"
 
     def __post_init__(self) -> None:
         resolved_router_type = self.router_type

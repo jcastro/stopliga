@@ -84,7 +84,13 @@ Advanced UniFi bootstrap overrides (most users can ignore these):
 - Set only `STOPLIGA_VPN_NAME` to pick the VPN Client network explicitly and still target all clients.
 - Set `STOPLIGA_VPN_NAME` and `STOPLIGA_TARGETS` together to limit the route to specific clients.
 - `STOPLIGA_TARGETS` accepts client hostnames, display names or MAC addresses. It does not accept network names.
-- `STOPLIGA_UNIFI_ROUTE_BACKEND` selects the traffic-route API: `auto` (default), `v2`, or `legacy`. `auto` tries the v2 `trafficroutes` API first and falls back to legacy `rest/trafficroute`. Use `v2` to skip the legacy collection on controllers that no longer expose it.
+- `STOPLIGA_UNIFI_ROUTE_BACKEND` selects the traffic-route API. The default `auto` checks v2 first and tries legacy if the route is absent or v2 is unsupported. Other errors stop discovery. Set `v2` or `legacy` to query only that API. The CLI flag is `--unifi-route-backend` and the TOML key is `[unifi] route_backend`.
+
+When changing APIs, keep the same state file. For a previously managed site and
+route, StopLiga checks the saved route ID before trusting a different API. If
+that route is missing or has a different ID, the cycle fails without writing
+to the router. Restore the previous API and check the route before migrating.
+A fresh installation has no saved route ID, so check the selected API first.
 
 ### Omada
 

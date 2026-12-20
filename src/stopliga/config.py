@@ -113,13 +113,11 @@ def _validate_host(host: str, *, field_name: str) -> None:
         return
 
 
-def _normalize_unifi_route_backend(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}, not {value!r}")
-    normalized = value.strip().lower()
+def _normalize_unifi_route_backend(value: Any) -> UniFiRouteBackend:
+    normalized = value.strip().lower() if isinstance(value, str) else None
     if normalized not in get_args(UniFiRouteBackend):
-        raise ConfigError(f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}, not {value!r}")
-    return normalized
+        raise ConfigError(f"unifi_route_backend must be one of {', '.join(get_args(UniFiRouteBackend))}")
+    return cast(UniFiRouteBackend, normalized)
 
 
 def _normalize_destination_field(value: Any) -> str:
@@ -406,7 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--unifi-route-backend",
         dest="unifi_route_backend",
-        choices=["auto", "v2", "legacy"],
+        choices=get_args(UniFiRouteBackend),
         default=None,
         help="UniFi traffic-route API: auto, v2, or legacy",
     )
@@ -840,17 +838,14 @@ def load_config(args: argparse.Namespace, environ: Mapping[str, str] | None = No
             field_name="unifi_verify_tls",
         ),
         unifi_ca_file=_parse_path(value, field_name="unifi_ca_file") if (value := unifi_ca_file) else None,
-        unifi_route_backend=cast(
-            UniFiRouteBackend,
-            _normalize_unifi_route_backend(
-                _first(
-                    args.unifi_route_backend,
-                    _env_value(env, "STOPLIGA_UNIFI_ROUTE_BACKEND"),
-                    _env_value(env, "UNIFI_ROUTE_BACKEND"),
-                    file_cfg.get("unifi_route_backend"),
-                    DEFAULTS.unifi_route_backend,
-                )
-            ),
+        unifi_route_backend=_normalize_unifi_route_backend(
+            _first(
+                args.unifi_route_backend,
+                _env_value(env, "STOPLIGA_UNIFI_ROUTE_BACKEND"),
+                _env_value(env, "UNIFI_ROUTE_BACKEND"),
+                file_cfg.get("unifi_route_backend"),
+                DEFAULTS.unifi_route_backend,
+            )
         ),
         opnsense_host=_first(_env_value(env, "OPNSENSE_HOST"), file_cfg.get("opnsense_host"), DEFAULTS.opnsense_host),
         opnsense_api_key=_first(

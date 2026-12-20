@@ -293,6 +293,22 @@ class StopLigaService:
                 items.append(item.strip())
         return tuple(items)
 
+    def _sync_guard(self, previous: dict[str, object], *, latest: SyncResult | None = None) -> dict[str, object]:
+        """Pass the last verified identity alongside, but never into, the persisted bootstrap guard."""
+        guard = self._load_bootstrap_guard(previous)
+        if self.config.router_type != "unifi":
+            return guard
+        if latest is not None:
+            return {**guard, "last_backend": latest.backend_name, "last_route_id": latest.route_id}
+        name = self._optional_str(previous, "route_name")
+        if (
+            not name
+            or name.strip().lower() != self.config.route_name.strip().lower()
+            or previous.get("site") != self.config.site
+        ):
+            return guard
+        return {**guard, "last_backend": previous.get("last_backend"), "last_route_id": previous.get("last_route_id")}
+
     def _run_router_sync(self, feed_snapshot: FeedSnapshot, previous_guard: dict[str, object]) -> SyncResult:
         if self._driver is None:
             self._driver = create_router_driver(self.config)
@@ -389,12 +405,14 @@ class StopLigaService:
                 if schedule_active and not self.schedule.is_active():
                     schedule_active = False
                     feed_snapshot = inactive_snapshot()
-                previous_guard = self._load_bootstrap_guard(previous_runtime_state)
+                previous_guard = self._sync_guard(previous_runtime_state)
                 result = self._run_router_sync(feed_snapshot, previous_guard)
                 # Discovery or a slow write can also cross the closing boundary.
                 if schedule_active and not self.schedule.is_active():
                     schedule_active = False
-                    result = self._run_router_sync(inactive_snapshot(), self._load_bootstrap_guard())
+                    result = self._run_router_sync(
+                        inactive_snapshot(), self._sync_guard(previous_runtime_state, latest=result)
+                    )
                 pending = self._notification_map(None, previous_runtime_state, "notification_pending")
                 acknowledged = self._notification_map(None, previous_runtime_state, "last_notified_blocked")
                 if schedule_active and not result.dry_run:
@@ -463,9 +481,7 @@ class StopLigaService:
                     previous_runtime_state = None
                     previous_runtime_state = self._load_runtime_state()
                     mutation_started = False
-                    result = self._run_router_sync(
-                        inactive_snapshot(), self._load_bootstrap_guard(previous_runtime_state)
-                    )
+                    result = self._run_router_sync(inactive_snapshot(), self._sync_guard(previous_runtime_state))
                     self._write_state(
                         status="dry_run" if result.dry_run else "success",
                         result=result,

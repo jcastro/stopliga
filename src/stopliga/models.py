@@ -42,7 +42,6 @@ class Config:
     hayahora_lookback_hours: int = 24
     unifi_verify_tls: bool = True
     unifi_ca_file: Path | None = None
-    unifi_route_backend: UniFiRouteBackend = "auto"
     opnsense_host: str | None = None
     opnsense_api_key: str | None = None
     opnsense_api_secret: str | None = None
@@ -100,6 +99,7 @@ class Config:
     webhook_verify_tls: bool | None = None
     webhook_ca_file: Path | None = None
     webhook_allow_plain_http: bool = False
+    unifi_route_backend: UniFiRouteBackend = "auto"
 
     def __post_init__(self) -> None:
         resolved_router_type = self.router_type

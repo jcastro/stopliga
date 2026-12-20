@@ -1173,37 +1173,14 @@ class LegacyTrafficRouteRestBackend(BaseRouteBackend):
         return f"{prefix}/api/s/{self.site_context.internal_name}/rest/trafficroute"
 
 
-_UNSUPPORTED_BACKEND_STATUSES = frozenset({404, 405, 501})
-
-
 def available_backends(client: UniFiClient, site_context: SiteContext) -> list[BaseRouteBackend]:
-    backends: list[BaseRouteBackend] = [
-        V2TrafficRoutesBackend(client, site_context),
-        LegacyTrafficRouteRestBackend(client, site_context),
-    ]
+    backends: list[BaseRouteBackend] = []
     selected = client.config.unifi_route_backend
-    if selected == "v2":
-        return backends[:1]
-    if selected == "legacy":
-        return backends[1:]
+    if selected == "v2" or selected == "auto":
+        backends.append(V2TrafficRoutesBackend(client, site_context))
+    if selected == "legacy" or selected == "auto":
+        backends.append(LegacyTrafficRouteRestBackend(client, site_context))
     return backends
-
-
-def _backend_collection_unsupported(backend: BaseRouteBackend, exc: StopLigaError) -> bool:
-    """Return True when this collection is absent rather than temporarily unreadable."""
-
-    if not isinstance(exc, HTTPStatusError):
-        return False
-    if exc.status_code in _UNSUPPORTED_BACKEND_STATUSES:
-        return True
-    # Newer UniFi Network releases dropped rest/trafficroute. Listing that
-    # unknown collection returns 400 api.err.InvalidObject, the same body used
-    # for other unknown rest resources on those controllers.
-    return (
-        backend.backend_name == LegacyTrafficRouteRestBackend.backend_name
-        and exc.status_code == 400
-        and "api.err.InvalidObject" in str(exc)
-    )
 
 
 def _discover_route(
@@ -1221,7 +1198,7 @@ def _discover_route(
         except AuthenticationError:
             raise
         except StopLigaError as exc:
-            if _backend_collection_unsupported(backend, exc):
+            if isinstance(exc, HTTPStatusError) and exc.status_code in (404, 405, 501):
                 unsupported.append(backend.backend_name)
                 continue
             raise DiscoveryError(f"Unable to inspect routes through {backend.backend_name}: {exc}") from exc

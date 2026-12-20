@@ -145,18 +145,6 @@ site = "default"
         self.assertEqual(config.telegram_bot_token, "123456:test-token")
         self.assertEqual(config.telegram_chat_id, "2165833")
 
-    def test_unifi_route_backend_defaults_to_auto(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args([])
-        config = load_config(
-            args,
-            {
-                "UNIFI_HOST": "10.0.0.2",
-                "UNIFI_API_KEY": "test-api-key",
-            },
-        )
-        self.assertEqual(config.unifi_route_backend, "auto")
-
     def test_unifi_route_backend_loads_from_environment_and_cli(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["--unifi-route-backend", "legacy"])

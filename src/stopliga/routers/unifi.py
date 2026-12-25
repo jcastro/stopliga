@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-import copy
 import http.cookiejar
 import json
 import logging
@@ -34,7 +33,7 @@ from ..utils import (
     IpTokenSortKey,
     canonicalize_ip_token_with_key,
     compact_json_bytes,
-    make_ssl_context,
+    controller_ssl_context,
     read_limited,
     shorten_json,
     sleep_with_backoff,
@@ -46,6 +45,7 @@ from .base import BeforeWrite, BootstrapGuardClearer, BootstrapGuardWriter, Rout
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}([:-]?[0-9a-fA-F]{2}){5}$")
 SAFE_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 ALL_CLIENTS_TARGET = {"type": "ALL_CLIENTS"}
+IP_VALUE_KEYS = ("ip_or_subnet", "ipOrSubnet", "ip", "value")
 TOP_LEVEL_ROUTE_UPDATE_FIELDS = frozenset(
     {
         "name",
@@ -251,7 +251,7 @@ def ip_entry_value(entry: Any) -> str | None:
     if isinstance(entry, str):
         return entry
     if isinstance(entry, dict):
-        for key in ("ip_or_subnet", "ip", "value"):
+        for key in IP_VALUE_KEYS:
             value = entry.get(key)
             if isinstance(value, str):
                 return value
@@ -268,22 +268,31 @@ def entries_match_desired_ips(entries: Sequence[Any], desired_ips: Sequence[str]
     return True
 
 
+def _copy_route_field(value: Any) -> Any:
+    """Copy JSON containers only. Scalars are immutable and JSON cannot have cycles."""
+
+    if isinstance(value, dict):
+        return {key: _copy_route_field(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_route_field(item) for item in value]
+    return value
+
+
 def infer_common_item_fields(entries: Sequence[Any]) -> dict[str, Any]:
     """Infer shared object fields so updates preserve object shape where possible."""
 
-    dict_entries = [entry for entry in entries if isinstance(entry, dict)]
-    if not dict_entries:
+    objects = (entry for entry in entries if isinstance(entry, dict))
+    first = next(objects, None)
+    if first is None:
         return {}
-    common_keys = set(dict_entries[0].keys())
-    for entry in dict_entries[1:]:
-        common_keys &= set(entry.keys())
-    common_keys -= {"ip_or_subnet", "ip", "value"}
-    result: dict[str, Any] = {}
-    for key in common_keys:
-        first_value = dict_entries[0].get(key)
-        if all(entry.get(key) == first_value for entry in dict_entries[1:]):
-            result[key] = copy.deepcopy(first_value)
-    return result
+    shared = {key: value for key, value in first.items() if key not in IP_VALUE_KEYS}
+    for entry in objects:
+        if not shared:
+            break
+        for key in tuple(shared):
+            if key not in entry or entry[key] != shared[key]:
+                del shared[key]
+    return _copy_route_field(shared)
 
 
 def format_ip_version(example_value: Any, ip_token: str) -> str | None:
@@ -293,64 +302,32 @@ def format_ip_version(example_value: Any, ip_token: str) -> str | None:
         return None
     version = 6 if ":" in ip_token else 4
     example = str(example_value)
-    mapping = {
-        "IPv4": "IPv4",
-        "IPv6": "IPv6",
-        "IPV4": "IPV4",
-        "IPV6": "IPV6",
-        "v4": "v4",
-        "v6": "v6",
-        "V4": "V4",
-        "V6": "V6",
-        "4": "4",
-        "6": "6",
-    }
-    if example not in mapping:
+    if example not in {"IPv4", "IPv6", "IPV4", "IPV6", "v4", "v6", "V4", "V6", "4", "6"}:
         return None
-    if example.startswith(("IPv", "IPV")):
-        prefix = example[:-1]
-        return f"{prefix}{version}"
-    if example.startswith(("v", "V")):
-        return f"{example[0]}{version}"
-    return str(version)
+    return f"{example[:-1]}{version}"
 
 
 def build_ip_objects(desired: Sequence[str], existing_entries: Sequence[Any]) -> list[dict[str, Any]]:
     """Build object-style IP entries following the shape of the current payload."""
 
     extras = infer_common_item_fields(existing_entries)
-    dict_entries = [entry for entry in existing_entries if isinstance(entry, dict)]
-    version_key = None
-    subnet_key = None
-    for key in ("ip_version", "ipVersion"):
-        if any(key in entry for entry in dict_entries):
-            version_key = key
-            break
-    for key in ("ip_or_subnet", "ipOrSubnet"):
-        if any(key in entry for entry in dict_entries):
-            subnet_key = key
-            break
-    example_version = None
+    keys = {key for entry in existing_entries if isinstance(entry, dict) for key in entry}
+    subnet_key = next((key for key in IP_VALUE_KEYS if key in keys), "ip_or_subnet")
+    version_key = next((key for key in ("ip_version", "ipVersion") if key in keys), None)
+    versions: dict[bool, str | None] = {}
     if version_key:
-        for entry in dict_entries:
-            if version_key in entry:
-                example_version = entry[version_key]
-                break
+        example = next(e[version_key] for e in existing_entries if isinstance(e, dict) and version_key in e)
+        versions = {False: format_ip_version(example, "0.0.0.0"), True: format_ip_version(example, "::")}
+        extras.pop(version_key, None)
 
     built: list[dict[str, Any]] = []
     for token in desired:
-        item = copy.deepcopy(extras)
-        item[subnet_key or "ip_or_subnet"] = token
-        if version_key:
-            formatted = format_ip_version(example_version, token)
-            if formatted is not None:
-                item[version_key] = formatted
-            else:
-                item.pop(version_key, None)
+        item = _copy_route_field(extras) if extras else {}
+        item[subnet_key] = token
+        if version_key and (version := versions[":" in token]) is not None:
+            item[version_key] = version
         built.append(item)
-    if not built and existing_entries:
-        return []
-    return built or [{subnet_key or "ip_or_subnet": token} for token in desired]
+    return built
 
 
 def get_nested(payload: dict[str, Any], path: str) -> Any:
@@ -384,18 +361,20 @@ def set_nested(payload: dict[str, Any], path: str, value: Any, *, create_missing
     current[parts[-1]] = value
 
 
-def build_route_update_template(route_record: dict[str, Any]) -> dict[str, Any]:
+def build_route_update_template(route_record: dict[str, Any], *, replacing: str | None = None) -> dict[str, Any]:
     """Build a minimal writable route payload from the current UniFi route record."""
 
     payload: dict[str, Any] = {}
     for key in TOP_LEVEL_ROUTE_UPDATE_FIELDS:
-        if key in route_record:
-            payload[key] = copy.deepcopy(route_record[key])
+        if key in route_record and key != replacing:
+            payload[key] = _copy_route_field(route_record[key])
 
     destination = route_record.get("destination")
     if isinstance(destination, dict):
         destination_payload = {
-            key: copy.deepcopy(value) for key, value in destination.items() if key in DESTINATION_UPDATE_FIELDS
+            key: _copy_route_field(value)
+            for key, value in destination.items()
+            if key in DESTINATION_UPDATE_FIELDS and f"destination.{key}" != replacing
         }
         if destination_payload:
             payload["destination"] = destination_payload
@@ -453,7 +432,7 @@ class UniFiClient:
         self.auth_headers: dict[str, str] | None = None
 
         cookie_jar = http.cookiejar.CookieJar()
-        context = make_ssl_context(verify=config.unifi_verify_tls, ca_file=config.unifi_ca_file)
+        context = controller_ssl_context(verify=config.unifi_verify_tls, ca_file=config.unifi_ca_file)
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(cookie_jar),
             urllib.request.HTTPSHandler(context=context),
@@ -545,7 +524,7 @@ class UniFiClient:
                         if isinstance(meta, dict) and meta.get("rc") not in (None, "ok"):
                             raise _ApplicationRejection(f"{method} {path} returned an application-level error")
                         return payload
-                    except json.JSONDecodeError as exc:
+                    except (ValueError, RecursionError) as exc:
                         raise RemoteRequestError(f"{method} {path} returned invalid JSON: {text[:500]}") from exc
             except urllib.error.HTTPError as exc:
                 try:
@@ -902,6 +881,7 @@ class BaseRouteBackend:
     def list_routes(self) -> tuple[str, list[dict[str, Any]]]:
         endpoint = self.collection_endpoint()
         payload = self.client.request("GET", endpoint)
+        expected = payload.get("totalCount") if isinstance(payload, dict) else None
         if isinstance(payload, dict):
             payload = next(
                 (payload[key] for key in ("data", "results", "items", "sites") if isinstance(payload.get(key), list)),
@@ -909,6 +889,16 @@ class BaseRouteBackend:
             )
         if not isinstance(payload, list) or any(not isinstance(record, dict) for record in payload):
             raise DiscoveryError(f"Endpoint {endpoint} returned an incomplete route inventory")
+        if isinstance(expected, str) and expected.isascii() and expected.isdigit() and len(expected) <= 10:
+            expected = int(expected)
+        if expected is not None and (type(expected) is not int or expected != len(payload)):
+            raise DiscoveryError(f"Endpoint {endpoint} returned an inconsistent route count")
+        seen: set[str] = set()
+        for record in payload:
+            identifier = route_id(record)
+            if identifier in seen:
+                raise DuplicateRouteError("UniFi returned multiple routes with the same ID")
+            seen.add(identifier)
         return endpoint, payload
 
     def collection_endpoint(self) -> str:
@@ -1037,7 +1027,8 @@ class BaseRouteBackend:
         if current_destinations == desired_list:
             return None, current_destinations, []
 
-        payload = build_route_update_template(route_record)
+        # Do not deep-copy the large list just to replace it on the next line.
+        payload = build_route_update_template(route_record, replacing=path)
         desired_value = self._build_destination_value(path, existing_entries, desired_ips)
         set_nested(payload, path, desired_value, create_missing=True)
         if path == "ip_addresses" and "matching_target" in payload and not payload.get("matching_target"):
@@ -1048,7 +1039,9 @@ class BaseRouteBackend:
         self, endpoint: str, route_record: dict[str, Any], desired_ips: Sequence[str], desired_enabled: bool
     ) -> UpdatePlan:
         destination_path = self._resolve_destination_path(route_record, allow_missing=False)
-        current_enabled = route_record.get("enabled") if isinstance(route_record.get("enabled"), bool) else None
+        current_enabled = route_record.get("enabled")
+        if not isinstance(current_enabled, bool):
+            raise UnsupportedRouteShapeError("Cannot safely roll back a route without a boolean enabled state")
         preserve_destinations = not desired_enabled and not desired_ips
         route_payload: dict[str, Any] | None = None
         current_destinations: list[str] = []
@@ -1111,7 +1104,8 @@ class BaseRouteBackend:
             linked_list_payload=linked_list_payload,
             linked_list_changed_fields=linked_list_changed_fields,
             linked_list_current_destinations=linked_list_current_destinations,
-            raw_route=copy.deepcopy(route_record) if route_payload is not None else None,
+            # One independent, writable snapshot for rollback. Exclude read-only controller metadata.
+            raw_route=build_route_update_template(route_record) if route_payload is not None else None,
             preserved_destination_count=preserved_count,
         )
 
@@ -1290,9 +1284,7 @@ def apply_plan(client: UniFiClient, backend: BaseRouteBackend, plan: UpdatePlan)
         operations.append(("route", plan.route_method, plan.route_endpoint, plan.route_payload))
 
     if plan.raw_route and plan.route_payload:
-        rollback_route_payload = build_route_update_template(plan.raw_route)
-        if rollback_route_payload:
-            rollback_operations["route"] = ("route", plan.route_method, plan.route_endpoint, rollback_route_payload)
+        rollback_operations["route"] = ("route", plan.route_method, plan.route_endpoint, plan.raw_route)
 
     if plan.linked_list_payload and plan.linked_list_endpoint and plan.linked_list_id:
         rollback_operations["linked_list"] = (
@@ -1496,12 +1488,9 @@ class UniFiRouterDriver(RouterDriver):
         bootstrap_source: str | None,
         bootstrap_network_id: str | None,
         bootstrap_target_macs: tuple[str, ...],
+        added_count: int,
+        removed_count: int,
     ) -> SyncResult:
-        if not feed_snapshot.desired_enabled and not feed_snapshot.destinations:
-            added: list[str] = []
-            removed: list[str] = []
-        else:
-            added, removed = compute_destination_delta(plan.current_destinations, plan.desired_destinations)
         return SyncResult(
             mode="local",
             route_name=self.config.route_name,
@@ -1519,14 +1508,14 @@ class UniFiRouterDriver(RouterDriver):
             destinations_hash=feed_snapshot.destinations_hash,
             summary=summarize_plan(plan, feed_snapshot),
             is_blocked=feed_snapshot.is_blocked,
-            added_destinations=len(added),
-            removed_destinations=len(removed),
+            added_destinations=added_count,
+            removed_destinations=removed_count,
             bootstrap_source=bootstrap_source,
             bootstrap_network_id=bootstrap_network_id,
             bootstrap_target_macs=bootstrap_target_macs,
         )
 
-    def _log_plan_details(self, *, plan: UpdatePlan, pending_manual_review: bool) -> None:
+    def _log_plan_details(self, *, plan: UpdatePlan, pending_manual_review: bool) -> tuple[int, int]:
         added, removed = (
             ([], [])
             if not plan.desired_enabled and not plan.desired_destinations
@@ -1563,6 +1552,8 @@ class UniFiRouterDriver(RouterDriver):
                 added_sample=",".join(added[:5]),
                 removed_sample=",".join(removed[:5]),
             )
+
+        return len(added), len(removed)
 
     def _plan_route_update(
         self,
@@ -1604,15 +1595,17 @@ class UniFiRouterDriver(RouterDriver):
                 log_unsupported_shape(self.logger, route_record)
             raise
 
+        added_count, removed_count = self._log_plan_details(plan=plan, pending_manual_review=pending_manual_review)
         result = self._build_result(
             plan=plan,
+            added_count=added_count,
+            removed_count=removed_count,
             feed_snapshot=feed_snapshot,
             created=created,
             bootstrap_source=bootstrap_source,
             bootstrap_network_id=bootstrap_network_id,
             bootstrap_target_macs=bootstrap_target_macs,
         )
-        self._log_plan_details(plan=plan, pending_manual_review=pending_manual_review)
         log_event(
             self.logger,
             logging.INFO if plan.has_changes or self.config.dry_run else logging.DEBUG,

@@ -12,9 +12,11 @@ import socket
 import zlib
 import urllib.error
 import urllib.request
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from math import ceil
 from typing import Any, Literal, overload
 from urllib.parse import urlparse, urlunparse
@@ -30,7 +32,6 @@ from .utils import (
     ip_token_sort_key,
     IpTokenSortKey,
     make_ssl_context,
-    read_limited,
     LimitedReader,
     sleep_with_backoff,
     stable_hash,
@@ -54,12 +55,40 @@ _FALSE_STATES = frozenset({"false", "0", "no", "off", "unblocked", "inactive", "
 
 
 @dataclass(slots=True)
+class _ActiveIPs:
+    """One timestamp per valid destination, even when many ISPs report it."""
+
+    latest: dict[str, datetime] = field(default_factory=dict)
+    invalid: list[tuple[str, datetime]] = field(default_factory=list)
+
+    def add(self, ip: str, stamp: datetime, *, known_valid: bool) -> None:
+        if not known_valid and ip not in self.latest:
+            try:
+                ip = canonicalize_ip_token(ip)
+            except ValueError:
+                # The cutoff and invalid-entry policy are applied after lastUpdate.
+                # Preserve the order and multiplicity of invalid rows for reporting.
+                self.invalid.append((ip, stamp))
+                return
+        previous = self.latest.get(ip)
+        if previous is None or stamp > previous:
+            self.latest[ip] = stamp
+
+    def __iter__(self) -> Iterator[tuple[str, datetime]]:
+        yield from self.latest.items()
+        yield from self.invalid
+
+
+@dataclass(slots=True)
 class _HistoryScan:
     payload: dict[str, Any]
     inspected_entries: int
     available_isps: dict[str, str]
     latest_state_at: datetime | None
     other_providers: dict[str, tuple[str, ...]]
+    # During sync the full nested JSON rows are unnecessary. lastUpdate may
+    # occur after data, so keep candidate addresses and their parsed dates.
+    candidates: _ActiveIPs | None = None
 
 
 class FeedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -137,7 +166,8 @@ def parse_status_payload(raw_text: str) -> tuple[dict[str, Any], bool]:
 
 def _record_active_provider(providers: dict[str, tuple[str, ...]], ip: str, isp: str | None) -> None:
     try:
-        token = canonicalize_ip_token(ip)
+        # Multiple ISPs commonly report the exact same canonical address.
+        token = ip if ip in providers else canonicalize_ip_token(ip)
     except ValueError:
         return
     # Keep even unlabelled IPs for the sentinel rule, but never count an
@@ -220,15 +250,13 @@ def _parse_hayahora_timestamp(value: Any) -> datetime | None:
     raw = value.strip()
     if "T" not in raw and " " not in raw:
         return None
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _hayahora_reference_time(payload: dict[str, Any]) -> datetime:
@@ -254,6 +282,31 @@ def _hayahora_reference_time(payload: dict[str, Any]) -> datetime:
     return latest or datetime.now(timezone.utc)
 
 
+def _history_candidates(
+    data: list[Any], target_isp: str | None, available_isps: dict[str, str]
+) -> Iterable[tuple[str, datetime]]:
+    """Also support callers that supply a decoded or compacted history."""
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        if target_isp is not None:
+            provider = normalize_hayahora_isp(entry.get("isp"))
+            if provider is not None:
+                available_isps.setdefault(provider, str(entry["isp"]).strip())
+            if provider != target_isp:
+                continue
+        changes = entry.get("stateChanges")
+        if not isinstance(changes, list) or not changes:
+            continue
+        latest = changes[-1]
+        if not isinstance(latest, dict) or "state" not in latest or not _truthy_state(latest["state"]):
+            continue
+        stamp = _parse_hayahora_timestamp(latest.get("timestamp"))
+        ip = entry.get("ip")
+        if stamp is not None and isinstance(ip, str) and ip.strip():
+            yield ip, stamp
+
+
 def extract_hayahora_active_ips(
     payload: dict[str, Any] | _HistoryScan,
     *,
@@ -275,36 +328,20 @@ def extract_hayahora_active_ips(
         raise InvalidFeedError("Hayahora lookback window must be >= 1 hour")
 
     target_isp = normalize_hayahora_isp(isp)
-    cutoff = _hayahora_reference_time(payload) - timedelta(hours=lookback_hours)
+    try:
+        cutoff = _hayahora_reference_time(payload) - timedelta(hours=lookback_hours)
+    except OverflowError as exc:
+        raise InvalidFeedError("Hayahora lookback window exceeds the supported date range") from exc
     available_isps = scan.available_isps if scan is not None else {}
     valid: dict[str, IpTokenSortKey] = {}
     invalid: list[str] = []
-    inspected = scan.inspected_entries if scan is not None else 0
-
-    for entry in data:
-        if not isinstance(entry, dict):
-            continue
-        if scan is None:
-            inspected += 1
-        if target_isp is not None:
-            normalized_entry_isp = normalize_hayahora_isp(entry.get("isp"))
-            if scan is None and normalized_entry_isp is not None:
-                available_isps.setdefault(normalized_entry_isp, str(entry.get("isp")).strip())
-            if normalized_entry_isp != target_isp:
-                continue
-        state_changes = entry.get("stateChanges")
-        if not isinstance(state_changes, list) or not state_changes:
-            continue
-        latest = state_changes[-1]
-        if not isinstance(latest, dict) or "state" not in latest:
-            continue
-        if not _truthy_state(latest["state"]):
-            continue
-        latest_timestamp = _parse_hayahora_timestamp(latest.get("timestamp"))
-        if latest_timestamp is None or latest_timestamp < cutoff:
-            continue
-        ip_value = entry.get("ip")
-        if not isinstance(ip_value, str) or not ip_value.strip():
+    inspected = scan.inspected_entries if scan is not None else sum(isinstance(row, dict) for row in data)
+    if scan is not None and scan.candidates is not None:
+        candidates: Iterable[tuple[str, datetime]] = scan.candidates
+    else:
+        candidates = _history_candidates(data, target_isp, available_isps)
+    for ip_value, latest_timestamp in candidates:
+        if latest_timestamp < cutoff or ip_value in valid:
             continue
         try:
             token, key = canonicalize_ip_token_with_key(ip_value)
@@ -364,7 +401,7 @@ def fetch_text(
     allow_private_hosts: bool = False,
     ca_file: Any = None,
     history_isp: str | None = None,
-    history: Literal[True],
+    history: Literal[True, "sync"],
 ) -> _HistoryScan: ...
 
 
@@ -393,7 +430,7 @@ def fetch_text(
     allow_private_hosts: bool = False,
     ca_file: Any = None,
     history_isp: str | None = None,
-    history: bool = False,
+    history: bool | Literal["sync"] = False,
 ) -> str | _HistoryScan:
     """Fetch text or a compact status scan over HTTP(S)."""
 
@@ -419,30 +456,20 @@ def fetch_text(
             },
         )
         try:
-            with opener.open(request, timeout=timeout) as response:
-                if history:
-                    try:
-                        source = LimitedReader(response, max_bytes, response.headers.get("Content-Length"))
-                        if response.headers.get("Content-Encoding", "").lower() == "gzip":
-                            with gzip.GzipFile(fileobj=source) as compressed:
-                                return _scan_history(LimitedReader(compressed, max_bytes), isp=history_isp)
-                        return _scan_history(source, isp=history_isp)
-                    except ValueError as exc:
-                        raise NetworkError(f"Unable to fetch {safe_url}: {exc}") from exc
+            with opener.open(request, timeout=timeout) as response, ExitStack() as stack:
+                is_gzip = response.headers.get("Content-Encoding", "").strip().lower() == "gzip"
                 try:
-                    body = read_limited(
-                        response,
-                        max_bytes=max_bytes,
-                        content_length=response.headers.get("Content-Length"),
-                    )
+                    source = LimitedReader(response, max_bytes, response.headers.get("Content-Length"))
+                    if is_gzip:
+                        compressed = stack.enter_context(gzip.GzipFile(fileobj=source))
+                        source = LimitedReader(compressed, max_bytes)
+                    if history:
+                        return _scan_history(source, isp=history_isp, for_sync=history == "sync")
+                    body = source.readall()
                 except ValueError as exc:
+                    if is_gzip:
+                        raise NetworkError(f"Invalid or oversized compressed feed from {safe_url}: {exc}") from exc
                     raise NetworkError(f"Unable to fetch {safe_url}: {exc}") from exc
-                if response.headers.get("Content-Encoding", "").lower() == "gzip":
-                    try:
-                        with gzip.GzipFile(fileobj=io.BytesIO(body)) as compressed:
-                            body = read_limited(compressed, max_bytes=max_bytes)
-                    except ValueError as exc:
-                        raise NetworkError(f"Invalid or oversized compressed feed from {safe_url}") from exc
                 try:
                     return body.decode("utf-8")
                 except UnicodeError as exc:
@@ -530,13 +557,13 @@ def _load_structured_hayahora_status(config: Config) -> _HistoryScan:
         else config.max_response_bytes,
         allow_private_hosts=config.feed_allow_private_hosts,
         ca_file=config.feed_ca_file,
-        history=True,
+        history="sync",
         history_isp=config.hayahora_isp,
     )
     scan = (
         raw_status_text
         if isinstance(raw_status_text, _HistoryScan)
-        else _scan_history(raw_status_text, isp=config.hayahora_isp)
+        else _scan_history(raw_status_text, isp=config.hayahora_isp, for_sync=True)
     )
     if isinstance(scan.payload.get("data"), list):
         validate_feed_freshness(scan, config.feed_max_age_seconds)
@@ -587,13 +614,19 @@ def compact_history(raw_text: Any) -> dict[str, Any]:
     return _scan_history(raw_text, keep_inactive=True).payload
 
 
-def _scan_history(raw_text: Any, *, keep_inactive: bool = False, isp: str | None = None) -> _HistoryScan:
+def _scan_history(
+    raw_text: Any, *, keep_inactive: bool = False, isp: str | None = None, for_sync: bool = False
+) -> _HistoryScan:
     """Retain candidate destinations and the metadata needed to validate all rows."""
     source = io.BytesIO(raw_text.encode("utf-8")) if isinstance(raw_text, str) else raw_text
     entry_keys = {"data.item.ip": "ip", "data.item.isp": "isp", "data.item.description": "description"}
     change_keys = {"data.item.stateChanges.item.state": "state", "data.item.stateChanges.item.timestamp": "timestamp"}
     payload: dict[str, Any] = {}
     entries: list[dict[str, Any]] = []
+    candidates = _ActiveIPs() if for_sync else None
+    # Repeated timestamps/ISP names are common. Drop both caches at the end of each scan.
+    parse_stamp = lru_cache(maxsize=256)(_parse_hayahora_timestamp)
+    normalize_isp = lru_cache(maxsize=64)(normalize_hayahora_isp)
     target_isp = normalize_hayahora_isp(isp)
     other_providers: dict[str, tuple[str, ...]] = {}
     entry: dict[str, Any] = {}
@@ -601,6 +634,7 @@ def _scan_history(raw_text: Any, *, keep_inactive: bool = False, isp: str | None
     latest: dict[str, Any] | None = None
     latest_stamp: datetime | None = None
     data_seen = False
+    changes_seen = False
     root_seen = False
     inspected_entries = 0
     available_isps: dict[str, str] = {}
@@ -614,43 +648,62 @@ def _scan_history(raw_text: Any, *, keep_inactive: bool = False, isp: str | None
             elif prefix == "" and event == "map_key":
                 if value in payload or (value == "data" and data_seen):
                     raise InvalidFeedError("Duplicate status feed keys are not supported")
-            elif prefix in {"lastUpdate", "isBlocked", "blocked", "state"} and event in {
-                "string",
-                "boolean",
-                "null",
-                "number",
-            }:
+            elif prefix in {"lastUpdate", "isBlocked", "blocked", "state"}:
+                if event not in {"string", "boolean", "null", "number"}:
+                    raise InvalidFeedError("Invalid status feed metadata")
                 payload[prefix] = value
-            elif prefix == "data" and event == "start_array":
-                data_seen = True
+            elif prefix == "data":
+                if event == "start_array":
+                    data_seen = True
+                elif event != "end_array":
+                    raise InvalidFeedError("Status feed data must be an array")
             elif prefix == "data.item" and event == "start_map":
-                entry, latest, latest_stamp = {}, None, None
-            elif prefix in {"data.item.ip", "data.item.isp", "data.item.description"} and event == "string":
-                entry[entry_keys[prefix]] = value
+                entry, latest, latest_stamp, changes_seen = {}, None, None, False
+            elif prefix == "data.item" and event not in {"map_key", "end_map"}:
+                raise InvalidFeedError("Status feed data must contain objects")
+            elif prefix in entry_keys:
+                if event not in {"string", "null"}:
+                    raise InvalidFeedError("Invalid status entry field")
+                key = entry_keys[prefix]
+                if key in entry:
+                    raise InvalidFeedError("Duplicate status entry fields are not supported")
+                entry[key] = value
+            elif prefix == "data.item.stateChanges":
+                if event == "start_array" and not changes_seen:
+                    changes_seen = True
+                elif event != "end_array":
+                    raise InvalidFeedError("Status entry requires a single stateChanges array")
             elif prefix == "data.item.stateChanges.item" and event == "start_map":
                 change = {}
-            elif prefix in {"data.item.stateChanges.item.state", "data.item.stateChanges.item.timestamp"} and event in {
-                "string",
-                "boolean",
-                "null",
-                "number",
-            }:
-                change[change_keys[prefix]] = value
+            elif prefix == "data.item.stateChanges.item" and event not in {"map_key", "end_map"}:
+                raise InvalidFeedError("State changes must be objects")
+            elif prefix in change_keys:
+                if event not in {"string", "boolean", "null", "number"}:
+                    raise InvalidFeedError("Invalid state change field")
+                key = change_keys[prefix]
+                if key in change:
+                    raise InvalidFeedError("Duplicate state change fields are not supported")
+                change[key] = value
             elif prefix == "data.item.stateChanges.item" and event == "end_map":
-                if "state" in change:
-                    stamp = _parse_hayahora_timestamp(change.get("timestamp"))
-                    if latest is None or (stamp is not None and (latest_stamp is None or stamp >= latest_stamp)):
-                        latest, latest_stamp = change, stamp
+                stamp = parse_stamp(change.get("timestamp"))
+                if for_sync and ("state" not in change or stamp is None):
+                    raise InvalidFeedError("Each state change requires a state and a valid timestamp")
+                if stamp is not None and (latest_state_at is None or stamp > latest_state_at):
+                    latest_state_at = stamp
+                if "state" in change and (
+                    latest is None or (stamp is not None and (latest_stamp is None or stamp >= latest_stamp))
+                ):
+                    latest, latest_stamp = change, stamp
             elif prefix == "data.item" and event == "end_map":
+                if for_sync and not changes_seen:
+                    raise InvalidFeedError("Status entry is missing stateChanges")
                 inspected_entries += 1
                 if inspected_entries > 100_000:
                     raise InvalidFeedError("Status feed exceeds the 100000-entry safety ceiling")
                 provider = entry.get("isp")
-                normalized = normalize_hayahora_isp(provider)
+                normalized = normalize_isp(provider)
                 if normalized is not None:
                     available_isps.setdefault(normalized, str(provider).strip())
-                if latest_stamp is not None and (latest_state_at is None or latest_stamp > latest_state_at):
-                    latest_state_at = latest_stamp
                 if not keep_inactive:
                     if latest is None or latest["state"] is False:
                         continue
@@ -659,25 +712,34 @@ def _scan_history(raw_text: Any, *, keep_inactive: bool = False, isp: str | None
                         state = state.strip().lower()
                         if state in _FALSE_STATES:
                             continue
-                    if target_isp is not None and normalized != target_isp:
-                        # Keep global evidence, not the nested history of other ISPs.
-                        # Unknown states stay in the normal validation path so an
-                        # explicit status field can still take precedence later.
-                        if entry.get("description") != HAYAHORA_HERO_DESCRIPTION:
+                    selected = target_isp is None or normalized == target_isp
+                    if not selected or candidates is not None:
+                        hero = entry.get("description") == HAYAHORA_HERO_DESCRIPTION
+                        if not selected and not hero:
                             continue
+                        # Preserve invalid states in other providers for the normal
+                        # validation path. An explicit global flag takes precedence.
                         if state is True or (isinstance(state, str) and state in _TRUE_STATES):
-                            if ip := entry.get("ip"):
-                                _record_active_provider(other_providers, ip, normalized)
+                            ip = entry.get("ip")
+                            if for_sync and ip is None:
+                                raise InvalidFeedError("Active status entry is missing its IP address")
+                            if ip and ip.strip():
+                                if hero:
+                                    _record_active_provider(other_providers, ip, normalized)
+                                if selected and candidates is not None and latest_stamp is not None:
+                                    candidates.add(ip, latest_stamp, known_valid=ip in other_providers)
                             continue
+                        if selected:
+                            _truthy_state(state)
                 entry["stateChanges"] = [latest] if latest is not None else []
                 entries.append(entry)
-    except (UnicodeError, ijson.JSONError) as exc:
+    except (UnicodeError, ijson.JSONError, OverflowError, RecursionError) as exc:
         raise InvalidFeedError("Status feed is not valid JSON") from exc
     if not root_seen:
         raise InvalidFeedError("Status feed must be a JSON object")
     if data_seen:
         payload["data"] = entries
-    return _HistoryScan(payload, inspected_entries, available_isps, latest_state_at, other_providers)
+    return _HistoryScan(payload, inspected_entries, available_isps, latest_state_at, other_providers, candidates)
 
 
 def _summarize_hayahora_active_status(

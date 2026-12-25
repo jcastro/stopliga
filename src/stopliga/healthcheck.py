@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
-import tomllib
+from typing import TYPE_CHECKING, Any
 
 from .errors import ConfigError, StateError
-from .models import Config
 from .state import StateStore
+
+if TYPE_CHECKING:
+    from .models import Config
 
 
 def write_healthcheck_settings(config: Config) -> None:
@@ -38,8 +39,12 @@ def _settings() -> tuple[Path, int]:
     app: dict[str, Any] = {}
     config_file = os.environ.get("STOPLIGA_CONFIG_FILE", "/config/config.toml")
     if Path(config_file).is_file():
+        import tomllib
+
         with open(config_file, "rb") as handle:
             app = tomllib.load(handle).get("app", {})
+        if not isinstance(app, dict):
+            raise ValueError("app must be a TOML table")
     path = os.environ.get("STOPLIGA_STATE_FILE", str(app.get("state_file", "/data/state.json")))
     mode = os.environ.get("STOPLIGA_RUN_MODE", app.get("run_mode", "once"))
     interval = int(os.environ.get("STOPLIGA_SYNC_INTERVAL_SECONDS", app.get("interval_seconds", 300)))
@@ -56,7 +61,7 @@ def main() -> int:
         healthy, message = StateStore(path).healthcheck(age)
         print(message)
         return 0 if healthy else 1
-    except (ConfigError, StateError, OSError, ValueError, TypeError) as exc:
+    except (ConfigError, StateError, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"Invalid healthcheck configuration: {exc}")
         return 1
 

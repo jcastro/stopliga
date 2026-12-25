@@ -30,10 +30,11 @@ from ..models import Config, FeedSnapshot, SyncResult
 from ..utils import (
     HTTP_TRANSPORT_ERRORS,
     compact_json_bytes,
-    make_ssl_context,
+    controller_ssl_context,
     read_limited,
     sleep_with_backoff,
     sort_canonical_ip_tokens,
+    stable_hash,
 )
 from .base import BeforeWrite, BootstrapGuardClearer, BootstrapGuardWriter, RouterDriver
 
@@ -231,7 +232,7 @@ class OmadaClient:
         self.config = config
         self.before_write: Callable[[], None] | None = None
         self.base_url = (config.omada_base_url or "").rstrip("/")
-        self.context = make_ssl_context(verify=config.omada_verify_tls, ca_file=config.omada_ca_file)
+        self.context = controller_ssl_context(verify=config.omada_verify_tls, ca_file=config.omada_ca_file)
         self.logger = logging.getLogger("stopliga.omada")
         self.access_token: str | None = None
 
@@ -279,7 +280,7 @@ class OmadaClient:
 
         try:
             decoded = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise RemoteRequestError("Omada authentication returned invalid JSON") from exc
         token = _normalize_text(decoded.get("accessToken")) if isinstance(decoded, dict) else None
         if token is None:
@@ -429,7 +430,7 @@ class OmadaClient:
     def _decode_json(raw: bytes) -> dict[str, Any] | None:
         try:
             decoded = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeError):
+        except (ValueError, RecursionError):
             return None
         return decoded if isinstance(decoded, dict) else None
 
@@ -448,13 +449,10 @@ class OmadaClient:
         if not isinstance(payload, dict):
             raise RemoteRequestError("Omada API returned an unsupported response shape")
         result = payload.get("result")
-        if isinstance(result, list):
-            return [item for item in result if isinstance(item, dict)]
-        if isinstance(result, dict):
-            data = result.get("data")
-            if isinstance(data, list):
-                return [item for item in data if isinstance(item, dict)]
-        raise RemoteRequestError("Omada API response did not include records")
+        rows = result.get("data") if isinstance(result, dict) else result
+        if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+            raise RemoteRequestError("Omada API response did not include valid records")
+        return rows
 
     @staticmethod
     def _result_id(payload: Any) -> str:
@@ -470,23 +468,43 @@ class OmadaClient:
 
     def _paged_records(self, path: str) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
-        seen_pages: set[bytes] = set()
+        seen_ids: set[str] = set()
+        seen_pages: set[str] = set()
+        expected: int | None = None
         for page in range(1, 101):
             payload = self.request("GET", f"{path}?page={page}&pageSize={PAGE_SIZE}")
             batch = self._records(payload)
-            signature = compact_json_bytes(batch)
-            if batch and signature in seen_pages:
-                raise RemoteRequestError("Omada pagination repeated a page; refusing an incomplete inventory")
-            seen_pages.add(signature)
-            records.extend(batch)
-            result = payload.get("result") if isinstance(payload, dict) else None
+            result = payload["result"]
             total = result.get("totalRows") if isinstance(result, dict) else None
-            if isinstance(total, int):
-                if len(records) >= total:
-                    return records
-                if not batch:
-                    raise RemoteRequestError("Omada pagination ended before its declared total")
-            elif len(batch) < PAGE_SIZE:
+            if total is not None:
+                if isinstance(total, str) and total.isascii() and total.isdigit() and len(total) <= 10:
+                    total = int(total)
+                if type(total) is not int or total < 0 or (expected is not None and total != expected):
+                    raise RemoteRequestError("Omada pagination returned an invalid or inconsistent total")
+                expected = total
+            if expected is not None and len(records) + len(batch) > expected:
+                raise RemoteRequestError("Omada pagination exceeded its declared total")
+            if expected is not None and not batch and len(records) < expected:
+                raise RemoteRequestError("Omada pagination ended before its declared total")
+            done = len(records) + len(batch) == expected if expected is not None else len(batch) < PAGE_SIZE
+            # IDs can overlap even when records change order or labels. Only
+            # fingerprint a page when we cannot identify all of its records.
+            missing_id = False
+            for record in batch:
+                record_id = record.get("id")
+                if not isinstance(record_id, str) or not record_id:
+                    missing_id = True
+                elif record_id in seen_ids:
+                    raise RemoteRequestError("Omada pagination repeated a page or object ID")
+                else:
+                    seen_ids.add(record_id)
+            if missing_id and (records or not done):
+                signature = stable_hash(batch)
+                if signature in seen_pages:
+                    raise RemoteRequestError("Omada pagination repeated a page; refusing an incomplete inventory")
+                seen_pages.add(signature)
+            records.extend(batch)
+            if done:
                 return records
         raise RemoteRequestError("Omada inventory exceeds its pagination safety limit")
 

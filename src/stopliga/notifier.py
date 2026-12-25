@@ -87,7 +87,8 @@ def _post_json(
     safe_url = _safe_notification_url(url)
     try:
         opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file))
+            urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file)),
+            _RejectRedirectHandler(),
         )
     except (OSError, ValueError) as exc:
         raise NetworkError(f"Notification setup failed for {safe_url}: {_safe_transport_error(exc)}") from None
@@ -113,7 +114,7 @@ def _post_json(
                     return None
                 try:
                     parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     return None
                 return parsed if isinstance(parsed, dict) else None
         except ValueError as exc:
@@ -142,16 +143,16 @@ def _post_json(
                     url=safe_url,
                     attempt=attempt,
                     retries=retries,
-                    error=exc,
+                    error=_safe_transport_error(exc),
                 )
                 sleep_with_backoff(attempt)
                 continue
-            raise NetworkError(f"Notification request failed for {safe_url}: {exc}") from exc
+            raise NetworkError(f"Notification request failed for {safe_url}: {_safe_transport_error(exc)}") from None
     return None
 
 
 class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects so only the configured endpoint can acknowledge a webhook."""
+    """Refuse redirects so only the configured endpoint can acknowledge a notification."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None

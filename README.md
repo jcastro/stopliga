@@ -215,7 +215,7 @@ docker run -d \
   --env-file .env \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/config:/config:ro" \
-  ghcr.io/jcastro/stopliga:0.1.36
+  ghcr.io/jcastro/stopliga:0.1.37
 ```
 
 The `/config` mount is optional.

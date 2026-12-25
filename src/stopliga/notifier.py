@@ -17,7 +17,7 @@ from .models import Config, NotificationLanguage, SyncResult
 from .state import utcnow_iso
 from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
 
-DEFAULT_USER_AGENT = "stopliga/0.1.36"
+DEFAULT_USER_AGENT = "stopliga/0.1.37"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:

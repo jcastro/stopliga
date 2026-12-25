@@ -6,14 +6,14 @@ import fcntl
 import json
 import logging
 import os
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .errors import AlreadyRunningError, ConfigError, StateError
-from .models import StateSnapshot
-from .utils import ensure_parent_dir
+
+if TYPE_CHECKING:
+    from .models import StateSnapshot
 
 MAX_STATE_FILE_BYTES = 1024 * 1024
 
@@ -41,8 +41,8 @@ class FileLock:
         self._handle: Any | None = None
 
     def acquire(self) -> None:
-        ensure_parent_dir(self.path)
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = self.path.open("a+", encoding="utf-8")
         except OSError as exc:
             raise StateError(f"Unable to open lock file {self.path}: {exc}") from exc
@@ -98,22 +98,24 @@ class StateStore:
 
     def load(self) -> dict[str, Any]:
         try:
-            stat_result = self.path.stat()
+            # Bound the actual read even if the file is replaced or grows.
+            with self.path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                if size > MAX_STATE_FILE_BYTES:
+                    raise ConfigError(f"State file exceeds safety limit of {MAX_STATE_FILE_BYTES} bytes: {self.path}")
+                raw = handle.read(size + 1)
+            if len(raw) != size:
+                raise StateError(f"State file changed during read: {self.path}")
+            text = raw.decode("utf-8")
         except FileNotFoundError:
             return {}
-        except OSError as exc:
-            raise StateError(f"Unable to read state file {self.path}: {exc}") from exc
-        if stat_result.st_size > MAX_STATE_FILE_BYTES:
-            raise ConfigError(f"State file exceeds safety limit of {MAX_STATE_FILE_BYTES} bytes: {self.path}")
-        try:
-            raw = self.path.read_text(encoding="utf-8")
         except UnicodeError as exc:
             raise ConfigError(f"State file is not valid UTF-8: {self.path}") from exc
         except OSError as exc:
             raise StateError(f"Unable to read state file {self.path}: {exc}") from exc
         try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            payload = json.loads(text)
+        except (ValueError, RecursionError) as exc:
             raise ConfigError(f"State file is not valid JSON: {self.path}") from exc
         if not isinstance(payload, dict):
             raise ConfigError(f"State file root must be a JSON object: {self.path}")
@@ -135,16 +137,21 @@ class StateStore:
         return bad_path
 
     def write(self, snapshot: StateSnapshot) -> None:
-        self.write_payload(dict(vars(snapshot)))
+        self.write_payload(vars(snapshot))
 
     def write_payload(self, payload: dict[str, object]) -> None:
         """Atomically persist a compact durable object."""
-        ensure_parent_dir(self.path)
+        import tempfile
+
+        data = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        if len(data) > MAX_STATE_FILE_BYTES:
+            raise StateError(f"Refusing to write state larger than {MAX_STATE_FILE_BYTES} bytes: {self.path}")
         temp_name: str | None = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_name = tempfile.mkstemp(prefix=f"{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=True, indent=2, sort_keys=True)
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(temp_name, 0o600)
@@ -175,12 +182,12 @@ class StateStore:
             return False, "runtime state requires reconciliation before further writes"
         if not last_success:
             return False, "no recent successful run in state file"
-        if status not in {"success", "dry_run"}:
+        if status not in ("success", "dry_run"):
             return False, f"last run status is {status!r} with consecutive_failures={consecutive_failures}"
 
         try:
             age_seconds = (datetime.now(timezone.utc) - _parse_iso8601(str(last_success))).total_seconds()
-        except ValueError:
+        except (ValueError, OverflowError):
             return False, f"state file contains an invalid last_success_at: {last_success!r}"
         if age_seconds < -60:
             return False, f"state file last_success_at is in the future ({int(age_seconds)}s)"

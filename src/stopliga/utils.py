@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from .errors import NetworkError
+
 
 IpTokenSortKey = tuple[int, int, int, int]
 HTTP_TRANSPORT_ERRORS = (OSError, HTTPException)
@@ -22,7 +24,7 @@ HTTP_TRANSPORT_ERRORS = (OSError, HTTPException)
 def sleep_with_backoff(attempt: int) -> None:
     """Sleep with exponential backoff and bounded jitter."""
 
-    base = min(12.0, 0.5 * (2 ** max(0, attempt - 1)))
+    base = min(12.0, 0.5 * (2 ** min(5, max(0, attempt - 1))))
     jitter = random.uniform(0.0, 0.5)
     time.sleep(base + jitter)
 
@@ -96,6 +98,14 @@ def sort_canonical_ip_tokens(values: Iterable[str]) -> list[str]:
     return sorted(keyed_tokens, key=keyed_tokens.__getitem__)
 
 
+def controller_ssl_context(*, verify: bool, ca_file: Path | None = None) -> ssl.SSLContext:
+    """Let loop mode recover if the controller CA is temporarily unreadable."""
+    try:
+        return make_ssl_context(verify=verify, ca_file=ca_file)
+    except (OSError, ValueError) as exc:
+        raise NetworkError(f"Unable to initialize controller TLS ({type(exc).__name__})") from None
+
+
 def make_ssl_context(*, verify: bool, ca_file: Path | None = None) -> ssl.SSLContext:
     """Reuse bounded trust-store contexts; refresh on CA changes or hourly."""
     stamp = ca_file.stat().st_mtime_ns if ca_file else 0
@@ -116,14 +126,7 @@ def _ssl_context(verify: bool, ca_file: str | None, stamp: int, epoch: int) -> s
 def read_limited(stream: Any, *, max_bytes: int, content_length: str | None = None) -> bytes:
     """Read a complete response body within a hard safety ceiling."""
 
-    reader = LimitedReader(stream, max_bytes, content_length)
-    return b"".join(iter(lambda: reader.read(65536), b""))
-
-
-def ensure_parent_dir(path: Path) -> None:
-    """Create parent directories for a file path when needed."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
+    return LimitedReader(stream, max_bytes, content_length).readall()
 
 
 def shorten_json(data: Any, limit: int = 4000) -> str:
@@ -163,9 +166,18 @@ class LimitedReader(io.RawIOBase):
             raise ValueError("Response exceeds its size limit")
         self.remaining -= len(data)
         self.position += len(data)
-        if not data and self.expected is not None and self.position < self.expected:
-            raise IncompleteRead(b"", self.expected - self.position)
+        if self.expected is not None:
+            if self.position > self.expected:
+                raise ValueError("Response exceeds its declared Content-Length")
+            if not data and self.position < self.expected:
+                raise IncompleteRead(b"", self.expected - self.position)
         return data
+
+    def readall(self) -> bytes:
+        buffer = io.BytesIO()
+        while chunk := self.read(65536):
+            buffer.write(chunk)
+        return buffer.getvalue()
 
     def readinto(self, buffer: Any) -> int:
         data = self.read(len(buffer))

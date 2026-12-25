@@ -133,6 +133,22 @@ def _event_message(event: str | None, fields: dict[str, Any]) -> str | None:
     return None
 
 
+_SUPPRESSED_BY_EVENT: dict[str, set[str]] = {
+    "feed_check": {"status_url", "ip_list_url", "strict_consistency"},
+    "feed_revision_resolved": {"revision"},
+    "feed_loaded": {"revision", "desired_enabled", "raw_lines", "feed_hash"},
+    "network_prefix_detected": {"prefix"},
+    "site_resolved": {"site_id"},
+    "route_found": {"backend", "endpoint"},
+    "route_check": {"backend", "route_id"},
+    "route_ip_delta": {"route_id", "added_sample", "removed_sample"},
+    "route_plan": {"route_id"},
+    "route_updating": {"route_id", "backend", "method"},
+    "linked_list_updating": {"linked_list_id"},
+    "sync_finish": {"route_id"},
+}
+
+
 def _visible_fields(event: str | None, fields: dict[str, Any], levelno: int) -> dict[str, Any]:
     if levelno <= logging.DEBUG:
         return dict(fields)
@@ -142,22 +158,8 @@ def _visible_fields(event: str | None, fields: dict[str, Any], levelno: int) -> 
     # Sync IDs are useful for deep debugging but noisy in normal container logs.
     visible.pop("sync_id", None)
 
-    suppressed_by_event: dict[str, set[str]] = {
-        "feed_check": {"status_url", "ip_list_url", "strict_consistency"},
-        "feed_revision_resolved": {"revision"},
-        "feed_loaded": {"revision", "desired_enabled", "raw_lines", "feed_hash"},
-        "network_prefix_detected": {"prefix"},
-        "site_resolved": {"site_id"},
-        "route_found": {"backend", "endpoint"},
-        "route_check": {"backend", "route_id"},
-        "route_ip_delta": {"route_id", "added_sample", "removed_sample"},
-        "route_plan": {"route_id"},
-        "route_updating": {"route_id", "backend", "method"},
-        "linked_list_updating": {"linked_list_id"},
-        "sync_finish": {"route_id"},
-    }
     if event is not None:
-        suppressed_fields = suppressed_by_event.get(event)
+        suppressed_fields = _SUPPRESSED_BY_EVENT.get(event)
         if suppressed_fields:
             for key in suppressed_fields:
                 visible.pop(key, None)

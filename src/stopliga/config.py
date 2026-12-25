@@ -44,7 +44,7 @@ def _parse_bool(value: Any, *, field_name: str) -> bool:
 
 
 def _parse_int(value: Any, *, field_name: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         raise ConfigError(f"Invalid integer value for {field_name}: {value!r}")
     try:
         return int(value)
@@ -60,7 +60,7 @@ def _parse_float(value: Any, *, field_name: str) -> float:
         if not math.isfinite(result):
             raise ValueError("value must be finite")
         return result
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConfigError(f"Invalid float value for {field_name}: {value!r}") from exc
 
 
@@ -136,7 +136,7 @@ def _normalize_destination_field(value: Any) -> str:
     return value.strip()
 
 
-def _validate_notification_url(url: str, *, field_name: str) -> ParseResult:
+def _validate_http_url(url: str, *, field_name: str) -> ParseResult:
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -147,17 +147,23 @@ def _validate_notification_url(url: str, *, field_name: str) -> ParseResult:
         raise ConfigError(f"{field_name} must include a hostname")
     if parsed.username or parsed.password:
         raise ConfigError(f"{field_name} must not embed credentials")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ConfigError(f"{field_name} must use a valid port between 1 and 65535") from None
+    if port == 0:
+        raise ConfigError(f"{field_name} must use a valid port between 1 and 65535")
     return parsed
 
 
 def _validate_gotify_url(url: str, *, allow_plain_http: bool) -> None:
-    parsed = _validate_notification_url(url, field_name="gotify_url")
+    parsed = _validate_http_url(url, field_name="gotify_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("gotify_url must use https unless STOPLIGA_GOTIFY_ALLOW_PLAIN_HTTP=true")
 
 
 def _validate_ntfy_url(url: str, *, allow_plain_http: bool) -> None:
-    parsed = _validate_notification_url(url, field_name="ntfy_url")
+    parsed = _validate_http_url(url, field_name="ntfy_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("ntfy_url must use https unless STOPLIGA_NTFY_ALLOW_PLAIN_HTTP=true")
     if parsed.query or parsed.fragment:
@@ -175,17 +181,11 @@ def _validate_webhook_url(url: str, *, allow_plain_http: bool) -> None:
             "webhook_url must contain only visible ASCII characters; percent-encode spaces and non-ASCII "
             "characters in the path and use punycode (xn--) for internationalized hostnames"
         )
-    parsed = _validate_notification_url(url, field_name="webhook_url")
+    parsed = _validate_http_url(url, field_name="webhook_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("webhook_url must use https unless STOPLIGA_WEBHOOK_ALLOW_PLAIN_HTTP=true")
     if parsed.fragment:
         raise ConfigError("webhook_url must not include a fragment component")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ConfigError("webhook_url must use a valid port between 1 and 65535") from exc
-    if port == 0:
-        raise ConfigError("webhook_url must use a valid port between 1 and 65535")
 
 
 def _validate_ntfy_topic(topic: str) -> None:
@@ -198,13 +198,7 @@ def _validate_ntfy_topic(topic: str) -> None:
 
 
 def _validate_api_base_url(url: str, *, field_name: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"https", "http"}:
-        raise ConfigError(f"{field_name} must use http or https, not {parsed.scheme!r}")
-    if not parsed.hostname:
-        raise ConfigError(f"{field_name} must include a hostname")
-    if parsed.username or parsed.password:
-        raise ConfigError(f"{field_name} must not embed credentials")
+    parsed = _validate_http_url(url, field_name=field_name)
     if parsed.query or parsed.fragment:
         raise ConfigError(f"{field_name} must not include query or fragment components")
 
@@ -1269,7 +1263,16 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("route_name must not be empty")
     if not config.site.strip():
         raise ConfigError("site must not be empty")
-    if len({config.state_file, config.lock_file, config.bootstrap_guard_file}) != 3:
+    if config.router_type == "unifi" and not 1 <= config.port <= 65535:
+        raise ConfigError("UniFi port must be between 1 and 65535")
+    # Reject aliases before acquiring the lock, which truncates the lock file.
+    try:
+        paths = (config.state_file, config.lock_file, config.bootstrap_guard_file)
+        resolved = {p.resolve() for p in paths}
+        existing = [p.stat() for p in paths if p.exists()]
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError("Unable to resolve state, lock or bootstrap guard path") from exc
+    if len(resolved) != 3 or len({(st.st_dev, st.st_ino) for st in existing}) != len(existing):
         raise ConfigError("state_file, lock_file and bootstrap_guard_file must be different paths")
     if config.invalid_entry_policy not in {"fail", "ignore"}:
         raise ConfigError(f"invalid_entry_policy must be fail|ignore, not {config.invalid_entry_policy!r}")

@@ -28,7 +28,7 @@ from .models import Config, FeedSnapshot, SyncResult
 from .utils import (
     HTTP_TRANSPORT_ERRORS,
     compact_json_bytes,
-    make_ssl_context,
+    controller_ssl_context,
     read_limited,
     sleep_with_backoff,
     sort_ip_tokens,
@@ -47,6 +47,13 @@ def sanitize_alias_name(name: str) -> str:
     if sanitized[0].isdigit():
         sanitized = "_" + sanitized
     return sanitized[:32]
+
+
+def _object_uuid(record: Any) -> str | None:
+    value = record.get("uuid") if isinstance(record, dict) else None
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", value.strip()):
+        return value.strip()
+    return None
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -94,10 +101,12 @@ def parse_alias_content(alias_record: dict[str, Any]) -> list[str]:
         else:
             raw = [value.strip() for value in content.values() if isinstance(value, str) and value.strip()]
     elif isinstance(content, list):
-        raw = [str(item).strip() for item in content if str(item).strip()]
+        if not all(isinstance(item, str) for item in content):
+            raise RemoteRequestError("OPNsense alias contains a non-text entry")
+        raw = [item.strip() for item in content if item.strip()]
     try:
         return sort_ip_tokens(raw)
-    except Exception:
+    except ValueError:
         return sorted(set(raw))
 
 
@@ -108,7 +117,7 @@ class OPNsenseClient:
         self.config = config
         self.before_write: Callable[[], None] | None = None
         self.logger = logging.getLogger("stopliga.opnsense")
-        context = make_ssl_context(
+        context = controller_ssl_context(
             verify=config.opnsense_verify_tls,
             ca_file=config.opnsense_ca_file,
         )
@@ -185,7 +194,7 @@ class OPNsenseClient:
                             if payload.get("validations"):
                                 raise RemoteRequestError(f"OPNsense {method_name} {path} rejected validation")
                         return payload
-                    except json.JSONDecodeError as exc:
+                    except (ValueError, RecursionError) as exc:
                         raise RemoteRequestError(f"{method_name} {path} returned invalid JSON: {text[:500]}") from exc
             except urllib.error.HTTPError as exc:
                 try:
@@ -246,35 +255,37 @@ class OPNsenseClient:
     def search_alias(self, name: str) -> dict[str, Any] | None:
         """Return the alias row whose name exactly matches."""
 
-        search_phrase = urllib.parse.quote(name, safe="")
-        payload = self.request("GET", f"/firewall/alias/searchItem?current=1&rowCount=-1&searchPhrase={search_phrase}")
-        rows = payload.get("rows", []) if isinstance(payload, dict) else []
-        if not isinstance(rows, list):
+        return self._search_unique("/firewall/alias/searchItem", "name", name)
+
+    def _search_unique(self, endpoint: str, field: str, value: str) -> dict[str, Any] | None:
+        phrase = urllib.parse.quote(value, safe="")
+        payload = self.request("GET", f"{endpoint}?current=1&rowCount=-1&searchPhrase={phrase}")
+        rows = payload.get("rows") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise RemoteRequestError("OPNsense search returned invalid rows")
-        total = payload.get("total") if isinstance(payload, dict) else None
+        total = payload.get("total")
         if total is not None:
-            try:
-                complete = int(total) == len(rows)
-            except (ValueError, TypeError):
-                complete = False
-            if not complete:
+            if isinstance(total, str) and total.isascii() and total.isdigit() and len(total) <= 10:
+                total = int(total)
+            if type(total) is not int or total != len(rows):
                 raise RemoteRequestError("OPNsense search returned an incomplete inventory")
-        matches = [
-            row
-            for row in rows
-            if isinstance(row, dict) and str(row.get("name", "")).strip().lower() == name.strip().lower()
-        ]
-        if len(matches) > 1:
-            raise DuplicateRouteError("Multiple OPNsense objects matched the managed name")
-        return matches[0] if matches else None
+        target = value.strip().lower()
+        match = None
+        for row in rows:
+            if str(row.get(field, "")).strip().lower() == target:
+                if match is not None:
+                    raise DuplicateRouteError(f"Multiple OPNsense objects matched the managed {field}")
+                match = row
+        return match
 
     def get_alias_item(self, uuid: str) -> dict[str, Any]:
         """Return the alias record, unwrapping the alias envelope if present."""
 
         payload = self.request("GET", f"/firewall/alias/getItem/{uuid}")
-        if isinstance(payload, dict) and "alias" in payload and isinstance(payload["alias"], dict):
-            return payload["alias"]
-        return payload if isinstance(payload, dict) else {}
+        record = payload.get("alias", payload) if isinstance(payload, dict) else None
+        if not isinstance(record, dict) or not isinstance(record.get("content"), (str, list, dict)):
+            raise RemoteRequestError("OPNsense alias response did not include valid content")
+        return record
 
     def create_alias(self, name: str, content: list[str]) -> str:
         payload = {
@@ -287,10 +298,10 @@ class OPNsenseClient:
             }
         }
         result = self.request("POST", "/firewall/alias/addItem", json_body=payload)
-        uuid = result.get("uuid") if isinstance(result, dict) else None
+        uuid = _object_uuid(result)
         if not uuid:
             raise DiscoveryError(f"OPNsense did not return a UUID after creating alias {name!r}")
-        return str(uuid)
+        return uuid
 
     def update_alias_content(self, uuid: str, name: str, content: list[str]) -> None:
         payload = {
@@ -313,27 +324,7 @@ class OPNsenseClient:
     def search_rule(self, description: str) -> dict[str, Any] | None:
         """Return the unique rule whose description exactly matches."""
 
-        search_phrase = urllib.parse.quote(description, safe="")
-        payload = self.request("GET", f"/firewall/filter/searchRule?current=1&rowCount=-1&searchPhrase={search_phrase}")
-        rows = payload.get("rows", []) if isinstance(payload, dict) else []
-        if not isinstance(rows, list):
-            raise RemoteRequestError("OPNsense search returned invalid rows")
-        total = payload.get("total") if isinstance(payload, dict) else None
-        if total is not None:
-            try:
-                complete = int(total) == len(rows)
-            except (ValueError, TypeError):
-                complete = False
-            if not complete:
-                raise RemoteRequestError("OPNsense search returned an incomplete inventory")
-        matches = [
-            row
-            for row in rows
-            if isinstance(row, dict) and str(row.get("description", "")).strip().lower() == description.strip().lower()
-        ]
-        if len(matches) > 1:
-            raise DuplicateRouteError("Multiple OPNsense objects matched the managed description")
-        return matches[0] if matches else None
+        return self._search_unique("/firewall/filter/searchRule", "description", description)
 
     def toggle_rule(self, uuid: str, enabled: bool) -> None:
         self.request("POST", f"/firewall/filter/toggleRule/{uuid}/{1 if enabled else 0}")
@@ -356,11 +347,11 @@ def sync_opnsense(config: Config, feed_snapshot: FeedSnapshot, *, client: OPNsen
             f"Firewall rule {config.route_name!r} not found in OPNsense. "
             "Create it in Firewall > Rules [new] (Firewall > Automation > Filter on older versions) before syncing"
         )
-    rule_id = str(rule.get("uuid", "")).strip() if rule else None
+    rule_id = _object_uuid(rule)
     if rule is not None and not rule_id:
         raise DiscoveryError("OPNsense rule does not expose a UUID")
     current_enabled = _rule_enabled(rule) if rule else None
-    alias_id = str(existing_alias.get("uuid", "")).strip() if existing_alias else None
+    alias_id = _object_uuid(existing_alias)
     if existing_alias is not None and not alias_id:
         raise DiscoveryError("OPNsense alias does not expose a UUID")
     current_ips = parse_alias_content(client.get_alias_item(alias_id)) if alias_id else []
@@ -446,8 +437,11 @@ def sync_opnsense(config: Config, feed_snapshot: FeedSnapshot, *, client: OPNsen
                 rollback_completed=bool(completed) and rollback_error is None,
                 rollback_error=rollback_error,
             ) from exc
-    added = len(set(desired_ips) - set(current_ips)) if not preserve else 0
-    removed = len(set(current_ips) - set(desired_ips)) if not preserve else 0
+    added = removed = 0
+    if alias_changed:
+        current_set, desired_set = set(current_ips), set(desired_ips)
+        added = len(desired_set - current_set)
+        removed = len(current_set - desired_set)
     return SyncResult(
         mode="opnsense",
         route_name=config.route_name,

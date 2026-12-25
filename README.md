@@ -215,7 +215,7 @@ docker run -d \
   --env-file .env \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/config:/config:ro" \
-  ghcr.io/jcastro/stopliga:0.1.36
+  ghcr.io/jcastro/stopliga:0.1.37
 ```
 
 The `/config` mount is optional.
@@ -227,6 +227,11 @@ entry. Downloads negotiate gzip with separate limits on compressed and expanded
 bytes. `STOPLIGA_FEED_MAX_AGE_SECONDS` defaults to 3600 (`[feeds].max_age_seconds`
 in TOML). A missing, stale or future history timestamp fails the cycle, leaves
 the router unchanged and fails the healthcheck until a fresh feed arrives.
+Each history row must contain a `stateChanges` array. Each change needs a state and
+a valid timestamp. Active records require an IP field. Invalid history fails the
+poll without disabling the route.
+StopLiga processes the history as it arrives, retaining the newest active timestamp
+per destination and counting distinct providers separately for global detection.
 
 When the schedule closes, StopLiga disables the managed route independently of
 feed availability. With no matching destinations it disables the route and keeps
@@ -235,7 +240,7 @@ or `state`) can still use `STOPLIGA_IP_LIST_URL`; custom DNS status feeds are
 supported too. `strict_feed_consistency` rejects an active legacy status with an
 empty TXT list. These legacy feeds have no history freshness guarantee.
 
-If a custom feed CA file becomes unavailable, the current cycle fails and
+If a custom feed or controller CA file becomes unavailable, the current cycle fails and
 loop mode retries on the next poll. StopLiga checks the configured feed URL
 ports at startup.
 
@@ -269,7 +274,9 @@ such as `event`, `destination_scope` and `is_blocked` keep their existing format
 
 When notifications are configured and StopLiga runs in `loop` mode, it sends a startup test message once when the service begins so you can verify delivery without waiting for the next route change.
 
-Gotify sends its configured token in `X-Gotify-Key`. Failed status-change
+Configure the final delivery URL for each provider. StopLiga refuses redirects
+and treats them as delivery failures. Gotify sends its configured token in
+`X-Gotify-Key`. Failed status-change
 notifications remain pending per provider and retry on the next successful sync,
 including after a restart. Successful providers are acknowledged separately.
 Pending status is coalesced to the newest observed state, so an old transition

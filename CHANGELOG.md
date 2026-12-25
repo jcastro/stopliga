@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.37 — 2026-12-25
+
+- Stream compressed feeds within both download and decompression limits. Keep one timestamp per active destination during a sync while preserving ISP filtering, global block detection, invalid row counts and the lookback window. Reject malformed history before changing the router, including missing state changes, invalid timestamps and duplicate fields.
+- Reduce memory and CPU when updating or disabling large UniFi routes. Keep a separate writable rollback snapshot, preserve IP field names and nested metadata, and reject incomplete inventories or ambiguous route states.
+- Detect overlapping and incomplete Omada pages. Stop on invalid OPNsense search results, missing alias content or unusable identifiers.
+- Reject conflicting state, lock and guard paths before locking. Limit state reads and writes, keep atomic replacement and write compact JSON. Reduce healthcheck startup overhead.
+- Validate ports and numeric settings at startup. Retry controller CA failures on the next loop. Refuse redirects for all notification providers and keep failed status messages pending. If your notification URL redirects, configure the final delivery URL directly.
+- Keep build tooling out of the application virtual environment on Alpine.
+
 ## 0.1.36 — 2026-12-20
 
 - Add Spanish startup and block status notifications for Telegram, Gotify, ntfy and webhooks with `STOPLIGA_LANGUAGE=es`, `--language es` or `[notifications] language = "es"` in TOML. English remains the default. Structured webhook fields stay unchanged (#26).

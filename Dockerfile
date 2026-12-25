@@ -1,5 +1,5 @@
 ARG PYTHON_BASE=python:3.12-alpine@sha256:e064671ca452259bab50e8e2c7bd896e39e9a343bb06ca25234adf6fe18d0fc7
-ARG VERSION=0.1.36
+ARG VERSION=0.1.37
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
 ARG SOURCE_URL=https://github.com/jcastro/stopliga
@@ -9,29 +9,24 @@ FROM ${PYTHON_BASE} AS builder
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PATH="/opt/venv/bin:${PATH}"
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /build
 
-RUN python -m venv /opt/venv
+# Build tools stay in this stage. Only install runtime wheels into the clean venv.
+RUN python -m pip install --upgrade pip==26.3 setuptools==82.0.1 wheel==0.46.3 \
+    && python -m venv --without-pip /opt/venv
 
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN pip install --upgrade pip==26.3 setuptools==82.0.1 wheel==0.46.3 \
-    && pip install --no-cache-dir .
-
-RUN rm -rf /opt/venv/lib/python*/site-packages/pip* \
-    /opt/venv/lib/python*/site-packages/setuptools* \
-    /opt/venv/lib/python*/site-packages/wheel* \
-    /opt/venv/bin/pip /opt/venv/bin/pip3 /opt/venv/bin/pip3.* \
-    && find /opt/venv -type d -name '__pycache__' -prune -exec rm -rf {} +
+RUN python -m pip wheel --no-build-isolation --wheel-dir /wheels . \
+    && python -m pip --python /opt/venv/bin/python install --no-index --no-compile --find-links=/wheels stopliga
 
 
 FROM ${PYTHON_BASE} AS runtime
 
-ARG VERSION=0.1.36
+ARG VERSION=0.1.37
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
 ARG SOURCE_URL=https://github.com/jcastro/stopliga

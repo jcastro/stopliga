@@ -275,7 +275,8 @@ such as `event`, `destination_scope` and `is_blocked` keep their existing format
 When notifications are configured and StopLiga runs in `loop` mode, it sends a startup test message once when the service begins so you can verify delivery without waiting for the next route change.
 
 Configure the final delivery URL for each provider. StopLiga refuses redirects
-and treats them as delivery failures. Gotify sends its configured token in
+and treats them as delivery failures. Use a Gotify base URL without a query
+or fragment. StopLiga appends `/message` and sends the configured token in
 `X-Gotify-Key`. Failed status-change
 notifications remain pending per provider and retry on the next successful sync,
 including after a restart. Successful providers are acknowledged separately.
@@ -388,6 +389,10 @@ Keep `local_only: true` when StopLiga reaches Home Assistant over the LAN.
 StopLiga refuses to apply an unexpectedly huge feed. The default ceiling is 16384 destinations. If the public list grows again before you update the container image, set `STOPLIGA_MAX_DESTINATIONS=16384` or a higher value in `.env`.
 
 For Omada, StopLiga splits destinations across managed IP Groups. The default `OMADA_GROUP_SIZE=32` lines up with the global feed ceiling and the conservative 512-group safety guard.
+Keep managed groups dedicated to StopLiga. If another policy route uses a group,
+StopLiga will refuse to change its addresses. Before removing a spare group,
+StopLiga checks the latest policy and group lists and skips groups that have
+been renamed, modified or referenced by another policy.
 
 ## Optional ISP Destination Filtering
 

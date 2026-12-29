@@ -272,7 +272,12 @@ class OPNsenseClient:
         target = value.strip().lower()
         match = None
         for row in rows:
-            if str(row.get(field, "")).strip().lower() == target:
+            identity = row.get(field)
+            if field == "description" and identity is None:
+                continue  # Unrelated rules may omit the optional description.
+            if not isinstance(identity, str) or (field == "name" and not identity.strip()):
+                raise RemoteRequestError(f"OPNsense search returned an invalid {field}")
+            if identity.strip().lower() == target:
                 if match is not None:
                     raise DuplicateRouteError(f"Multiple OPNsense objects matched the managed {field}")
                 match = row

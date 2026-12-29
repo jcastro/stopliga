@@ -144,7 +144,7 @@ class StopLigaService:
         bootstrap_network_id: str | None,
         bootstrap_target_macs: tuple[str, ...],
     ) -> None:
-        if self.config.dry_run:
+        if self.config.dry_run or self.config.router_type != "unifi":
             return
         desired = (bootstrap_source, bootstrap_network_id, bootstrap_target_macs)
         previous = self.bootstrap_guard_store.load()
@@ -189,11 +189,24 @@ class StopLigaService:
         previous_failures = previous.get("consecutive_failures", 0)
         if not isinstance(previous_failures, int):
             previous_failures = 0
+        # A failed fetch after reconfiguration must not attach an old
+        # controller ID to a new route. An in-flight write, on the other
+        # hand, must always identify the scope that needs reconciliation.
+        route_name, site = self.config.route_name, self.config.site
+        identity = previous
+        if result is None:
+            old_name = self._optional_str(previous, "route_name")
+            old_site = self._optional_str(previous, "site")
+            if old_name != route_name or old_site != site:
+                if not partial_failure and old_name and old_site:
+                    route_name, site = old_name, old_site
+                else:
+                    identity = {}
         snapshot = StateSnapshot(
             status=status,
             run_mode=self.config.run_mode,
-            route_name=self.config.route_name,
-            site=self.config.site,
+            route_name=route_name,
+            site=site,
             last_attempt_at=now,
             last_success_at=now
             if status in {"success", "dry_run"}
@@ -201,8 +214,8 @@ class StopLigaService:
             last_error=error,
             last_mode=result.mode if result else self._optional_str(previous, "last_mode"),
             last_sync_id=sync_id or self._optional_str(previous, "last_sync_id"),
-            last_route_id=result.route_id if result else self._optional_str(previous, "last_route_id"),
-            last_backend=result.backend_name if result else self._optional_str(previous, "last_backend"),
+            last_route_id=result.route_id if result else self._optional_str(identity, "last_route_id"),
+            last_backend=result.backend_name if result else self._optional_str(identity, "last_backend"),
             feed_hash=result.feed_hash if result else self._optional_str(previous, "feed_hash"),
             destinations_hash=result.destinations_hash if result else self._optional_str(previous, "destinations_hash"),
             changed=result.changed if result else False,
@@ -226,13 +239,13 @@ class StopLigaService:
             last_ntfy_message_id=self._notification_str(notification_state, previous, "last_ntfy_message_id"),
             last_telegram_message_id=self._notification_int(notification_state, previous, "last_telegram_message_id"),
             last_telegram_chat_id=self._notification_str(notification_state, previous, "last_telegram_chat_id"),
-            bootstrap_source=result.bootstrap_source if result else self._optional_str(previous, "bootstrap_source"),
+            bootstrap_source=result.bootstrap_source if result else self._optional_str(identity, "bootstrap_source"),
             bootstrap_network_id=result.bootstrap_network_id
             if result
-            else self._optional_str(previous, "bootstrap_network_id"),
+            else self._optional_str(identity, "bootstrap_network_id"),
             bootstrap_target_macs=result.bootstrap_target_macs
             if result
-            else self._string_tuple(previous, "bootstrap_target_macs"),
+            else self._string_tuple(identity, "bootstrap_target_macs"),
         )
         self.state_store.write(snapshot)
 
@@ -295,9 +308,9 @@ class StopLigaService:
 
     def _sync_guard(self, previous: dict[str, object], *, latest: SyncResult | None = None) -> dict[str, object]:
         """Pass the last verified identity alongside, but never into, the persisted bootstrap guard."""
-        guard = self._load_bootstrap_guard(previous)
         if self.config.router_type != "unifi":
-            return guard
+            return {}
+        guard = self._load_bootstrap_guard(previous)
         if latest is not None:
             return {**guard, "last_backend": latest.backend_name, "last_route_id": latest.route_id}
         name = self._optional_str(previous, "route_name")

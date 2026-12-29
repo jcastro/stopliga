@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,6 +84,8 @@ class FileLock:
             self.release()
         except StateError:
             if exc_type is not None:
+                import logging
+
                 logging.getLogger("stopliga.state").exception("lock_release_failed", exc_info=True)
                 return
             raise
@@ -168,6 +169,8 @@ class StateStore:
                 try:
                     os.unlink(temp_name)
                 except OSError:
+                    import logging
+
                     logging.getLogger("stopliga.state").warning("state_temp_cleanup_failed", exc_info=True)
 
     def healthcheck(self, max_age_seconds: int) -> tuple[bool, str]:

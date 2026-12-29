@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reduce repeated address parsing and sorting in large Hayahora feeds, TXT lists and router updates. Merge adjacent IPv4 ranges in Omada without expanding existing networks. Reduce healthcheck startup overhead.
+- Check linked UniFi list IDs, keep route identity tied to the last verified site after a failed fetch and preserve the UniFi bootstrap guard when using another router.
+- Reject inconsistent Omada policies, group data and inventory counts before using them. Recheck group contents and references before cleanup. Reject incomplete OPNsense alias names while allowing rules without descriptions.
+- Reject unusable runtime paths, excessive waits and Gotify base URLs with a query or fragment. Keep custom feed and notification paths and Omada error bodies out of retry diagnostics.
+
 ## 0.1.37 — 2026-12-25
 
 - Stream compressed feeds within both download and decompression limits. Keep one timestamp per active destination during a sync while preserving ISP filtering, global block detection, invalid row counts and the lookback window. Reject malformed history before changing the router, including missing state changes, invalid timestamps and duplicate fields.

@@ -803,12 +803,17 @@ class LinkedTrafficMatchingListHelper:
         for path in self._candidate_paths(list_id):
             try:
                 payload = self.client.request("GET", path)
-                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-                    return path, payload["data"]
-                if isinstance(payload, dict):
-                    return path, payload
+            except AuthenticationError:
+                raise
             except StopLigaError:
                 continue
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                payload = payload["data"]
+            if isinstance(payload, dict):
+                for key in ("id", "_id"):
+                    if key in payload and payload[key] != list_id:
+                        raise DiscoveryError("UniFi returned a different linked traffic matching list")
+                return path, payload
         raise DiscoveryError(f"Unable to read linked traffic matching list {list_id}")
 
     def build_update(

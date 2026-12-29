@@ -31,6 +31,7 @@ from ..utils import (
     HTTP_TRANSPORT_ERRORS,
     compact_json_bytes,
     controller_ssl_context,
+    ip_token_sort_key,
     read_limited,
     sleep_with_backoff,
     sort_canonical_ip_tokens,
@@ -89,23 +90,34 @@ def _normalize_text(value: Any) -> str | None:
 
 
 def _string_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
+    if value is None:
         return []
-    result: list[str] = []
-    for item in value:
-        if isinstance(item, str) and item.strip():
-            result.append(item.strip())
-    return result
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise RemoteRequestError("Omada returned an invalid list of identifiers")
+    return [item.strip() for item in value]
 
 
 def _sorted_ints(values: Any) -> list[int]:
-    if not isinstance(values, list):
+    if values is None:
         return []
-    result: list[int] = []
-    for item in values:
-        if isinstance(item, int):
-            result.append(item)
-    return sorted(result)
+    if not isinstance(values, list) or not all(type(item) is int for item in values):
+        raise RemoteRequestError("Omada returned an invalid protocol list")
+    return sorted(values)
+
+
+def _integer(value: Any, field: str) -> int:
+    if isinstance(value, str) and len(value) <= 11 and re.fullmatch(r"-?[0-9]+", value):
+        return int(value)
+    if type(value) is not int:
+        raise RemoteRequestError(f"Omada returned an invalid {field}")
+    return value
+
+
+def _backup_enabled(record: dict[str, Any]) -> bool:
+    value = record.get("backupInterface", False)
+    if not isinstance(value, bool):
+        raise RemoteRequestError("Omada returned an invalid backupInterface")
+    return value
 
 
 def _network_sort_key(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> tuple[int, int, int, int]:
@@ -113,13 +125,36 @@ def _network_sort_key(network: ipaddress.IPv4Network | ipaddress.IPv6Network) ->
 
 
 def _collapse_destinations(destinations: Sequence[str]) -> list[str]:
-    ipv4_networks: list[ipaddress.IPv4Network] = []
+    """Merge inclusive IPv4 ranges without constructing a network per host."""
+
+    ranges: list[tuple[int, int]] = []
     for token in destinations:
-        network = ipaddress.ip_network(token, strict=False)
-        if not isinstance(network, ipaddress.IPv4Network):
+        version, start, prefix, _ = ip_token_sort_key(token)
+        if version != 4:
             raise UnsupportedRouteShapeError("Omada policy routing currently supports IPv4 destinations only")
-        ipv4_networks.append(network)
-    return [str(network) for network in sorted(ipaddress.collapse_addresses(ipv4_networks), key=_network_sort_key)]
+        ranges.append((start, start + (1 << (32 - prefix)) - 1))
+    if not ranges:
+        return []
+    ranges.sort()
+    result: list[str] = []
+
+    def emit(first: int, last: int) -> None:
+        address = ipaddress.IPv4Address(first)
+        if first == last:
+            result.append(f"{address}/32")
+        else:
+            result.extend(str(net) for net in ipaddress.summarize_address_range(address, ipaddress.IPv4Address(last)))
+
+    spans = iter(ranges)
+    first, last = next(spans)
+    for start, end in spans:
+        if start > last + 1:
+            emit(first, last)
+            first, last = start, end
+        elif end > last:
+            last = end
+    emit(first, last)
+    return result
 
 
 def _chunked(values: Sequence[str], size: int) -> list[list[str]]:
@@ -129,25 +164,29 @@ def _chunked(values: Sequence[str], size: int) -> list[list[str]]:
 def _group_destinations(record: dict[str, Any]) -> list[str]:
     entries = record.get("ipList")
     if not isinstance(entries, list):
-        return []
+        raise RemoteRequestError("Omada IP Group does not expose a valid ipList")
     destinations: dict[str, tuple[int, int, int, int]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
-            continue
+            raise RemoteRequestError("Omada IP Group contains a malformed entry")
         ip_value = _normalize_text(entry.get("ip"))
         mask_value = entry.get("mask")
-        if ip_value is None or not isinstance(mask_value, int):
-            continue
-        network = ipaddress.ip_network(f"{ip_value}/{mask_value}", strict=False)
+        if ip_value is None or type(mask_value) is not int or not 0 <= mask_value <= 32:
+            raise RemoteRequestError("Omada IP Group contains an invalid address or prefix")
+        try:
+            network = ipaddress.IPv4Network((ip_value, mask_value), strict=False)
+        except ValueError as exc:
+            raise RemoteRequestError("Omada IP Group contains an invalid IPv4 network") from exc
         destinations.setdefault(str(network), _network_sort_key(network))
     return sorted(destinations, key=destinations.__getitem__)
 
 
 def _group_payload(name: str, destinations: Sequence[str]) -> dict[str, Any]:
+    # Both the proposed and the rollback networks are already canonical CIDRs.
     ip_list = []
     for token in destinations:
-        network = ipaddress.ip_network(token, strict=False)
-        ip_list.append({"ip": str(network.network_address), "mask": network.prefixlen})
+        address, prefix = token.split("/")
+        ip_list.append({"ip": address, "mask": int(prefix)})
     return {
         "name": name,
         "type": OMADA_GROUP_TYPE_IP,
@@ -167,15 +206,15 @@ def _policy_payload_from_route(record: dict[str, Any]) -> dict[str, Any]:
         "name": _normalize_text(record.get("name")) or "",
         "status": _route_status(record),
         "protocols": _sorted_ints(record.get("protocols")),
-        "backupInterface": bool(record.get("backupInterface")),
-        "sourceType": int(record.get("sourceType", OMADA_SOURCE_TYPE_NETWORK)),
+        "backupInterface": _backup_enabled(record),
+        "sourceType": _integer(record.get("sourceType", OMADA_SOURCE_TYPE_NETWORK), "sourceType"),
         "sourceIds": _string_list(record.get("sourceIds")),
-        "destinationType": int(record.get("destinationType", OMADA_DESTINATION_TYPE_IP_GROUP)),
+        "destinationType": _integer(record.get("destinationType", OMADA_DESTINATION_TYPE_IP_GROUP), "destinationType"),
         "destinationIds": _string_list(record.get("destinationIds")),
     }
     interface_type = record.get("interfaceType")
-    if isinstance(interface_type, int):
-        payload["interfaceType"] = interface_type
+    if interface_type is not None:
+        payload["interfaceType"] = _integer(interface_type, "interfaceType")
     interface_id = _normalize_text(record.get("interfaceId"))
     if interface_id is not None:
         payload["interfaceId"] = interface_id
@@ -193,12 +232,12 @@ def _normalize_policy_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "name": _normalize_text(payload.get("name")) or "",
         "status": _route_status(payload),
         "protocols": _sorted_ints(payload.get("protocols")),
-        "backupInterface": bool(payload.get("backupInterface")),
-        "sourceType": int(payload.get("sourceType", OMADA_SOURCE_TYPE_NETWORK)),
+        "backupInterface": _backup_enabled(payload),
+        "sourceType": _integer(payload.get("sourceType", OMADA_SOURCE_TYPE_NETWORK), "sourceType"),
         "sourceIds": sorted(_string_list(payload.get("sourceIds"))),
-        "destinationType": int(payload.get("destinationType", OMADA_DESTINATION_TYPE_IP_GROUP)),
+        "destinationType": _integer(payload.get("destinationType", OMADA_DESTINATION_TYPE_IP_GROUP), "destinationType"),
         "destinationIds": sorted(_string_list(payload.get("destinationIds"))),
-        "interfaceType": int(payload.get("interfaceType", OMADA_INTERFACE_TYPE_WAN)),
+        "interfaceType": _integer(payload.get("interfaceType", OMADA_INTERFACE_TYPE_WAN), "interfaceType"),
         "interfaceId": _normalize_text(payload.get("interfaceId")),
         "wanPortIds": sorted(_string_list(payload.get("wanPortIds") or payload.get("wan Port Ids"))),
         "vpnIds": sorted(_string_list(payload.get("vpnIds") or payload.get("vpn Ids"))),
@@ -213,7 +252,10 @@ def _flatten_route_destinations(
 ) -> list[str]:
     if route_record is None:
         return []
-    if int(route_record.get("destinationType", -1)) != OMADA_DESTINATION_TYPE_IP_GROUP:
+    if (
+        _integer(route_record.get("destinationType", OMADA_DESTINATION_TYPE_IP_GROUP), "destinationType")
+        != OMADA_DESTINATION_TYPE_IP_GROUP
+    ):
         return []
     destinations: list[str] = []
     for group_id in _string_list(route_record.get("destinationIds")):
@@ -222,9 +264,30 @@ def _flatten_route_destinations(
             destinations.extend(cached)
             continue
         group = groups_by_id.get(group_id)
-        if group is not None:
-            destinations.extend(_group_destinations(group))
+        if group is None:
+            raise RemoteRequestError("Omada route refers to an IP Group missing from the inventory")
+        destinations.extend(_group_destinations(group))
     return sort_canonical_ip_tokens(destinations)
+
+
+def _groups_by_id(groups: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        group_id = _normalize_text(group.get("groupId"))
+        if group_id is None or group_id in result:
+            raise RemoteRequestError("Omada group inventory contains a missing or duplicate groupId")
+        result[group_id] = group
+    return result
+
+
+def _referenced_groups(routes: Sequence[dict[str, Any]], *, exclude: dict[str, Any] | None = None) -> set[str]:
+    return {
+        group_id
+        for route in routes
+        if route is not exclude
+        for field in ("sourceIds", "destinationIds")
+        for group_id in _string_list(route.get(field))
+    }
 
 
 class OmadaClient:
@@ -263,16 +326,8 @@ class OmadaClient:
                     content_length=response.headers.get("Content-Length"),
                 )
         except urllib.error.HTTPError as exc:
-            try:
-                raw = read_limited(exc, max_bytes=min(self.config.max_response_bytes, 256 * 1024))
-            except ValueError:
-                raw = b"<oversized error response>"
-            except HTTP_TRANSPORT_ERRORS:
-                raw = b""
-            finally:
-                exc.close()
-            message = raw.decode("utf-8", errors="replace") if raw else str(exc)
-            raise AuthenticationError(f"Omada authentication failed: HTTP {exc.code}: {message}") from exc
+            exc.close()
+            raise AuthenticationError(f"Omada authentication failed: HTTP {exc.code}") from None
         except ValueError as exc:
             raise RemoteRequestError("Omada authentication response exceeded its size limit") from exc
         except HTTP_TRANSPORT_ERRORS as exc:
@@ -326,8 +381,8 @@ class OmadaClient:
                 except urllib.error.HTTPError as exc:
                     try:
                         raw = read_limited(exc, max_bytes=min(self.config.max_response_bytes, 256 * 1024))
-                    except ValueError:
-                        raw = b"<oversized error response>"
+                    except (ValueError, *HTTP_TRANSPORT_ERRORS):
+                        raw = b""
                     finally:
                         exc.close()
                     payload = self._decode_json(raw)
@@ -362,10 +417,7 @@ class OmadaClient:
                                 )
                                 continue
                             raise
-                    message = raw.decode("utf-8", errors="replace") if raw else str(exc)
-                    last_error = RemoteRequestError(
-                        f"Omada request failed for {method} {path}: HTTP {exc.code}: {message}"
-                    )
+                    last_error = RemoteRequestError(f"Omada request failed for {method} {path}: HTTP {exc.code}")
                     if attempt < attempts:
                         log_event(
                             self.logger,
@@ -436,22 +488,26 @@ class OmadaClient:
 
     @staticmethod
     def _raise_if_api_error(payload: dict[str, Any]) -> None:
-        error_code = payload.get("errorCode")
-        if not isinstance(error_code, int) or error_code == 0:
+        error_code = _integer(payload.get("errorCode", 0), "errorCode")
+        if error_code == 0:
             return
-        message = _normalize_text(payload.get("msg")) or f"errorCode={error_code}"
+        # Upstream error bodies may echo credentials or an entire submitted policy.
+        message = f"errorCode={error_code}"
         if error_code in AUTH_ERROR_CODES:
             raise AuthenticationError(f"Omada API authentication failed: {message}")
         raise RemoteRequestError(f"Omada API returned {message}")
 
     @staticmethod
-    def _records(payload: Any) -> list[dict[str, Any]]:
+    def _records(payload: Any, *, paged: bool = False) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             raise RemoteRequestError("Omada API returned an unsupported response shape")
         result = payload.get("result")
         rows = result.get("data") if isinstance(result, dict) else result
         if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
             raise RemoteRequestError("Omada API response did not include valid records")
+        if not paged and isinstance(result, dict) and result.get("totalRows") is not None:
+            if _integer(result["totalRows"], "totalRows") != len(rows):
+                raise RemoteRequestError("Omada returned an incomplete inventory")
         return rows
 
     @staticmethod
@@ -466,14 +522,14 @@ class OmadaClient:
             raise RemoteRequestError("Omada API create response did not include an object id")
         return group_id
 
-    def _paged_records(self, path: str) -> list[dict[str, Any]]:
+    def _paged_records(self, path: str, *, id_field: str = "id") -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         seen_pages: set[str] = set()
         expected: int | None = None
         for page in range(1, 101):
             payload = self.request("GET", f"{path}?page={page}&pageSize={PAGE_SIZE}")
-            batch = self._records(payload)
+            batch = self._records(payload, paged=True)
             result = payload["result"]
             total = result.get("totalRows") if isinstance(result, dict) else None
             if total is not None:
@@ -491,7 +547,7 @@ class OmadaClient:
             # fingerprint a page when we cannot identify all of its records.
             missing_id = False
             for record in batch:
-                record_id = record.get("id")
+                record_id = record.get(id_field)
                 if not isinstance(record_id, str) or not record_id:
                     missing_id = True
                 elif record_id in seen_ids:
@@ -510,7 +566,7 @@ class OmadaClient:
 
     def list_sites(self) -> list[dict[str, Any]]:
         return self._paged_records(
-            f"/openapi/v1/{urllib.parse.quote(self.config.omada_omadac_id or '', safe='')}/sites"
+            f"/openapi/v1/{urllib.parse.quote(self.config.omada_omadac_id or '', safe='')}/sites", id_field="siteId"
         )
 
     def resolve_site(self) -> OmadaSite:
@@ -656,12 +712,11 @@ class OmadaRouterDriver(RouterDriver):
     def _build_managed_groups_by_name(self, groups: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         managed: dict[str, dict[str, Any]] = {}
         for group in groups:
-            if int(group.get("type", -1)) != OMADA_GROUP_TYPE_IP:
-                continue
             name = _normalize_text(group.get("name"))
-            group_id = _normalize_text(group.get("groupId"))
-            if name is None or group_id is None or not self._is_managed_group_name(name):
+            if name is None or not self._is_managed_group_name(name):
                 continue
+            if _integer(group.get("type"), "group type") != OMADA_GROUP_TYPE_IP:
+                raise DiscoveryError(f"Managed Omada name {name!r} belongs to a different group type")
             if name in managed:
                 raise DiscoveryError(f"Multiple Omada IP Groups matched the managed name {name!r}")
             managed[name] = group
@@ -851,9 +906,7 @@ class OmadaRouterDriver(RouterDriver):
         desired_destinations = _collapse_destinations(feed_snapshot.destinations)
 
         all_groups = client.list_groups(site.site_id)
-        groups_by_id = {
-            group_id: group for group in all_groups if (group_id := _normalize_text(group.get("groupId"))) is not None
-        }
+        groups_by_id = _groups_by_id(all_groups)
         managed_groups = self._build_managed_groups_by_name(all_groups)
         managed_group_destinations = {name: _group_destinations(group) for name, group in managed_groups.items()}
         managed_group_destinations_by_id = {
@@ -863,14 +916,9 @@ class OmadaRouterDriver(RouterDriver):
         }
         routes = client.list_policy_routes(site.site_id)
         route_record = self._find_route(routes)
-        shared_group_ids = {
-            group_id
-            for other in routes
-            if other is not route_record
-            for field in ("sourceIds", "destinationIds")
-            for group_id in _string_list(other.get(field))
-            if isinstance(group_id, str)
-        }
+        if route_record is not None and _normalize_text(route_record.get("id")) is None:
+            raise RemoteRequestError("Omada route does not expose an id")
+        shared_group_ids = _referenced_groups(routes, exclude=route_record)
         current_destinations = _flatten_route_destinations(route_record, groups_by_id, managed_group_destinations_by_id)
         current_enabled = _route_status(route_record) if route_record is not None else None
         if not desired_destinations:
@@ -935,7 +983,11 @@ class OmadaRouterDriver(RouterDriver):
                     raise RemoteRequestError("Omada route does not expose an id")
                 client.update_policy_route(site.site_id, disabled_route_id, desired_route_payload)
                 refreshed_route = self._find_route(client.list_policy_routes(site.site_id))
-                if refreshed_route is None or self._route_needs_update(refreshed_route, desired_route_payload):
+                if (
+                    refreshed_route is None
+                    or _normalize_text(refreshed_route.get("id")) != disabled_route_id
+                    or self._route_needs_update(refreshed_route, desired_route_payload)
+                ):
                     raise RemoteRequestError(f"Omada route {self.config.route_name!r} was not disabled")
             return SyncResult(
                 mode="local",
@@ -981,13 +1033,13 @@ class OmadaRouterDriver(RouterDriver):
                 group_changes_needed = True
 
         desired_group_name_set = set(desired_group_names)
-        extra_group_ids = sorted(
-            group_id
+        extra_groups = {
+            group_id: name
             for name, group in managed_groups.items()
             if name not in desired_group_name_set
-            if (group_id := _normalize_text(group.get("groupId"))) is not None
-        )
-        if extra_group_ids:
+            if (group_id := _normalize_text(group.get("groupId"))) is not None and group_id not in shared_group_ids
+        }
+        if extra_groups:
             group_changes_needed = True
 
         desired_route_payload = self._desired_route_payload(
@@ -1066,7 +1118,6 @@ class OmadaRouterDriver(RouterDriver):
         try:
             for name, chunk in zip(desired_group_names, desired_chunks, strict=True):
                 existing_group = managed_groups.get(name)
-                payload = _group_payload(name, chunk)
                 if existing_group is not None:
                     group_id = _normalize_text(existing_group.get("groupId"))
                     if group_id is None:
@@ -1078,7 +1129,7 @@ class OmadaRouterDriver(RouterDriver):
                     if group_id in shared_group_ids:
                         raise UnsupportedRouteShapeError("Managed Omada group is referenced by another route")
                     current_stage = "group-update"
-                    client.update_group(site.site_id, group_id, payload)
+                    client.update_group(site.site_id, group_id, _group_payload(name, chunk))
                     group_mutations.append(
                         GroupMutation("restore", group_id, _group_payload(name, existing_destinations))
                     )
@@ -1086,7 +1137,7 @@ class OmadaRouterDriver(RouterDriver):
                     continue
 
                 current_stage = "group-create"
-                group_id = client.create_group(site.site_id, payload)
+                group_id = client.create_group(site.site_id, _group_payload(name, chunk))
                 final_destination_ids.append(group_id)
                 group_mutations.append(GroupMutation("delete", group_id))
                 completed_stages.append(f"group-create:{name}")
@@ -1119,15 +1170,11 @@ class OmadaRouterDriver(RouterDriver):
 
             current_stage = "verify"
             refreshed_groups = client.list_groups(site.site_id)
-            refreshed_groups_by_id = {
-                group_id: group
-                for group in refreshed_groups
-                if (group_id := _normalize_text(group.get("groupId"))) is not None
-            }
+            refreshed_groups_by_id = _groups_by_id(refreshed_groups)
             refreshed_routes = client.list_policy_routes(site.site_id)
             refreshed_route = self._find_route(refreshed_routes)
-            if refreshed_route is None:
-                raise RemoteRequestError(f"Omada route {self.config.route_name!r} disappeared after update")
+            if refreshed_route is None or _normalize_text(refreshed_route.get("id")) != route_id:
+                raise RemoteRequestError(f"Omada route {self.config.route_name!r} changed identity after update")
             if self._route_needs_update(refreshed_route, desired_route_payload):
                 raise RemoteRequestError(
                     f"Omada route {self.config.route_name!r} was not updated to the expected state"
@@ -1138,9 +1185,23 @@ class OmadaRouterDriver(RouterDriver):
 
             current_stage = "cleanup"
             deleted_extra_groups = 0
-            for group_id in extra_group_ids:
-                if group_id in shared_group_ids:
+            # A group can be reassigned or renamed while we are updating
+            # the route. Only delete an unchanged, still unreferenced group.
+            referenced = _referenced_groups(refreshed_routes) if extra_groups else set()
+            safe_to_delete: list[str] = []
+            for group_id, name in sorted(extra_groups.items()):
+                refreshed = refreshed_groups_by_id.get(group_id)
+                if (
+                    group_id in referenced
+                    or refreshed is None
+                    or _normalize_text(refreshed.get("name")) != name
+                    or _integer(refreshed.get("type"), "group type") != OMADA_GROUP_TYPE_IP
+                    or _group_destinations(refreshed) != managed_group_destinations[name]
+                ):
                     continue
+                safe_to_delete.append(group_id)
+            # Finish validation before the first irreversible cleanup operation.
+            for group_id in safe_to_delete:
                 try:
                     client.delete_group(site.site_id, group_id)
                     deleted_extra_groups += 1
@@ -1202,7 +1263,7 @@ class OmadaRouterDriver(RouterDriver):
                     self._rollback_group(client, site.site_id, mutation)
                 if rollback_attempted:
                     restored_groups = client.list_groups(site.site_id)
-                    restored_by_id = {str(group.get("groupId")): group for group in restored_groups}
+                    restored_by_id = _groups_by_id(restored_groups)
                     for mutation in group_mutations:
                         restored = restored_by_id.get(mutation.group_id)
                         if mutation.action == "delete":
@@ -1216,7 +1277,11 @@ class OmadaRouterDriver(RouterDriver):
                     if created_route and restored_route is not None:
                         raise RemoteRequestError("Omada rollback left a newly created route")
                     if route_changed and original_route_payload is not None:
-                        if restored_route is None or self._route_needs_update(restored_route, original_route_payload):
+                        if (
+                            restored_route is None
+                            or _normalize_text(restored_route.get("id")) != route_id
+                            or self._route_needs_update(restored_route, original_route_payload)
+                        ):
                             raise RemoteRequestError("Omada rollback could not verify the original route")
                 rollback_completed = rollback_attempted
             except StopLigaError as rollback_exc:

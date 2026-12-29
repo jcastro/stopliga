@@ -21,7 +21,7 @@ from stopliga.routers.omada import (
     _group_destinations,
     _normalize_policy_payload,
 )
-from stopliga.routers.unifi import LinkedTrafficMatchingListHelper
+from stopliga.routers.unifi import LinkedTrafficMatchingListHelper, entries_match_desired_ips
 from stopliga.schedule import inactive_snapshot
 
 
@@ -304,3 +304,20 @@ def test_omada_http_failures_do_not_log_the_response_body(auth):
     assert response.closed
     assert "HTTP 403" in str(caught.value)
     assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "entry,match",
+    [
+        (" 192.0.2.1 ", True),
+        ({"ip_or_subnet": "192.0.2.1", "value": "192.0.2.2"}, True),
+        ({"ip_or_subnet": "192.0.2.2", "value": "192.0.2.1"}, False),
+        ({"ip_or_subnet": None, "ipOrSubnet": " 192.0.2.1 "}, True),
+        ({"ip": "192.0.2.1"}, True),
+        ({"value": "192.0.2.1"}, True),
+        (None, False),
+        ({"ip_or_subnet": False}, False),
+    ],
+)
+def test_unifi_fast_comparison_preserves_field_precedence_and_whitespace(entry, match):
+    assert entries_match_desired_ips([entry], ["192.0.2.1"]) is match

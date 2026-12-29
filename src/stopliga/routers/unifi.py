@@ -262,7 +262,11 @@ def entries_match_desired_ips(entries: Sequence[Any], desired_ips: Sequence[str]
     if len(entries) != len(desired_ips):
         return False
     for entry, desired_ip in zip(entries, desired_ips, strict=True):
-        raw_value = ip_entry_value(entry)
+        # Most routes contain plain strings or the primary address field.
+        # Fall back to the full field search for other controller versions.
+        raw_value = entry.get(IP_VALUE_KEYS[0]) if isinstance(entry, dict) else entry
+        if not isinstance(raw_value, str):
+            raw_value = ip_entry_value(entry)
         if raw_value is None or raw_value.strip() != desired_ip:
             return False
     return True
@@ -836,7 +840,7 @@ class LinkedTrafficMatchingListHelper:
                 raise UnsupportedRouteShapeError(
                     f"Linked traffic matching list {list_id} expects IPv{expected_version} entries but received {token!r}"
                 )
-        if entries_match_desired_ips(current_items, desired_list):
+        if current_items == desired_list or entries_match_desired_ips(current_items, desired_list):
             current_destinations = desired_list
         else:
             try:

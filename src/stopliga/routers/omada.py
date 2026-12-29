@@ -498,16 +498,22 @@ class OmadaClient:
         raise RemoteRequestError(f"Omada API returned {message}")
 
     @staticmethod
-    def _records(payload: Any, *, paged: bool = False) -> list[dict[str, Any]]:
+    def _record_page(payload: Any) -> tuple[list[Any], Any]:
         if not isinstance(payload, dict):
             raise RemoteRequestError("Omada API returned an unsupported response shape")
         result = payload.get("result")
         rows = result.get("data") if isinstance(result, dict) else result
-        if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        if not isinstance(rows, list):
             raise RemoteRequestError("Omada API response did not include valid records")
-        if not paged and isinstance(result, dict) and result.get("totalRows") is not None:
-            if _integer(result["totalRows"], "totalRows") != len(rows):
-                raise RemoteRequestError("Omada returned an incomplete inventory")
+        return rows, result.get("totalRows") if isinstance(result, dict) else None
+
+    @staticmethod
+    def _records(payload: Any) -> list[dict[str, Any]]:
+        rows, total = OmadaClient._record_page(payload)
+        if not all(isinstance(item, dict) for item in rows):
+            raise RemoteRequestError("Omada API response did not include valid records")
+        if total is not None and _integer(total, "totalRows") != len(rows):
+            raise RemoteRequestError("Omada returned an incomplete inventory")
         return rows
 
     @staticmethod
@@ -529,9 +535,7 @@ class OmadaClient:
         expected: int | None = None
         for page in range(1, 101):
             payload = self.request("GET", f"{path}?page={page}&pageSize={PAGE_SIZE}")
-            batch = self._records(payload, paged=True)
-            result = payload["result"]
-            total = result.get("totalRows") if isinstance(result, dict) else None
+            batch, total = self._record_page(payload)
             if total is not None:
                 if isinstance(total, str) and total.isascii() and total.isdigit() and len(total) <= 10:
                     total = int(total)
@@ -547,6 +551,8 @@ class OmadaClient:
             # fingerprint a page when we cannot identify all of its records.
             missing_id = False
             for record in batch:
+                if not isinstance(record, dict):
+                    raise RemoteRequestError("Omada API response did not include valid records")
                 record_id = record.get(id_field)
                 if not isinstance(record_id, str) or not record_id:
                     missing_id = True

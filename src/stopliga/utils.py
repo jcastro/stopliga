@@ -9,6 +9,7 @@ from http.client import HTTPException, IncompleteRead
 import ipaddress
 import json
 import random
+import socket
 import ssl
 import time
 from pathlib import Path
@@ -19,6 +20,15 @@ from .errors import NetworkError
 
 IpTokenSortKey = tuple[int, int, int, int]
 HTTP_TRANSPORT_ERRORS = (OSError, HTTPException)
+
+
+def safe_transport_error(exc: BaseException) -> str:
+    """Describe a transport error without echoing text that may contain a private URL."""
+
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        return f"{type(exc).__name__} ({type(reason).__name__})"
+    return type(exc).__name__
 
 
 def sleep_with_backoff(attempt: int) -> None:
@@ -42,6 +52,21 @@ def compact_json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
 
 
+def _packed_ipv4(token: str) -> bytes | None:
+    """Fast path for already canonical dotted decimal hosts, never CIDR or IPv6.
+
+    Round-trip to exclude platform-specific alternate spellings. All other
+    inputs retain the standard ipaddress parser and its validation rules.
+    """
+    if ":" in token or "/" in token:
+        return None
+    try:
+        packed = socket.inet_pton(socket.AF_INET, token)
+    except (OSError, ValueError):
+        return None
+    return packed if socket.inet_ntoa(packed) == token else None
+
+
 def canonicalize_ip_token(value: str) -> str:
     """Normalize a single IPv4/IPv6 address or CIDR to a canonical string."""
 
@@ -50,6 +75,8 @@ def canonicalize_ip_token(value: str) -> str:
         raise ValueError("empty token")
     if "/" in token:
         return str(ipaddress.ip_network(token, strict=False))
+    if _packed_ipv4(token) is not None:
+        return token
     return str(ipaddress.ip_address(token))
 
 
@@ -59,6 +86,8 @@ def ip_token_sort_key(token: str) -> IpTokenSortKey:
     if "/" in token:
         network = ipaddress.ip_network(token, strict=False)
         return (network.version, int(network.network_address), network.prefixlen, 1)
+    if (packed := _packed_ipv4(token)) is not None:
+        return (4, int.from_bytes(packed, "big"), 32, 0)
     address = ipaddress.ip_address(token)
     return (address.version, int(address), address.max_prefixlen, 0)
 
@@ -70,6 +99,8 @@ def canonicalize_ip_token_with_key(value: str) -> tuple[str, IpTokenSortKey]:
     if "/" in token:
         network = ipaddress.ip_network(token, strict=False)
         return str(network), (network.version, int(network.network_address), network.prefixlen, 1)
+    if (packed := _packed_ipv4(token)) is not None:
+        return token, (4, int.from_bytes(packed, "big"), 32, 0)
     address = ipaddress.ip_address(token)
     return str(address), (address.version, int(address), address.max_prefixlen, 0)
 
@@ -79,7 +110,7 @@ def sort_ip_tokens(values: Iterable[str]) -> list[str]:
 
     keyed_tokens: dict[str, IpTokenSortKey] = {}
     for value in values:
-        if not value or not value.strip():
+        if not value or value in keyed_tokens or not value.strip():
             continue
         token, key = canonicalize_ip_token_with_key(value)
         keyed_tokens.setdefault(token, key)
@@ -91,7 +122,7 @@ def sort_canonical_ip_tokens(values: Iterable[str]) -> list[str]:
 
     keyed_tokens: dict[str, IpTokenSortKey] = {}
     for token in values:
-        if not token or not token.strip():
+        if not token or token in keyed_tokens or not token.strip():
             continue
         key = ip_token_sort_key(token)
         keyed_tokens.setdefault(token, key)

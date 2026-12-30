@@ -15,9 +15,16 @@ from .errors import NetworkError, NotificationDeliveryError, StopLigaError
 from .logging_utils import log_event
 from .models import Config, NotificationLanguage, SyncResult
 from .state import utcnow_iso
-from .utils import HTTP_TRANSPORT_ERRORS, compact_json_bytes, make_ssl_context, read_limited, sleep_with_backoff
+from .utils import (
+    HTTP_TRANSPORT_ERRORS,
+    compact_json_bytes,
+    make_ssl_context,
+    read_limited,
+    safe_transport_error,
+    sleep_with_backoff,
+)
 
-DEFAULT_USER_AGENT = "stopliga/0.1.37"
+DEFAULT_USER_AGENT = "stopliga/0.1.38"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:
@@ -84,32 +91,35 @@ def _post_json(
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     body = compact_json_bytes(payload)
-    safe_url = _safe_notification_url(url)
+    safe_url = _safe_notification_url(url, redact_path=True)
     try:
         opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=make_ssl_context(verify=verify_tls, ca_file=ca_file)),
             _RejectRedirectHandler(),
         )
     except (OSError, ValueError) as exc:
-        raise NetworkError(f"Notification setup failed for {safe_url}: {_safe_transport_error(exc)}") from None
+        raise NetworkError(f"Notification setup failed for {safe_url}: {safe_transport_error(exc)}") from None
     logger = logging.getLogger("stopliga.notify")
     for attempt in range(1, max(1, retries) + 1):
-        request = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": DEFAULT_USER_AGENT,
-                **(headers or {}),
-            },
-            method="POST",
-        )
         try:
+            request = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": DEFAULT_USER_AGENT,
+                    **(headers or {}),
+                },
+                method="POST",
+            )
             with opener.open(request, timeout=timeout) as response:
-                raw = read_limited(
-                    response, max_bytes=1024 * 1024, content_length=response.headers.get("Content-Length")
-                )
+                try:
+                    raw = read_limited(
+                        response, max_bytes=1024 * 1024, content_length=response.headers.get("Content-Length")
+                    )
+                except ValueError:
+                    raise NetworkError(f"Invalid or oversized notification response for {safe_url}") from None
                 if not raw:
                     return None
                 try:
@@ -118,7 +128,7 @@ def _post_json(
                     return None
                 return parsed if isinstance(parsed, dict) else None
         except ValueError as exc:
-            raise NetworkError(f"Notification response exceeded its size limit for {safe_url}") from exc
+            raise NetworkError(f"Invalid notification request for {safe_url}: {safe_transport_error(exc)}") from None
         except urllib.error.HTTPError as exc:
             exc.close()
             if exc.code in {408, 429, 500, 502, 503, 504} and attempt < retries:
@@ -133,7 +143,7 @@ def _post_json(
                 )
                 sleep_with_backoff(attempt)
                 continue
-            raise NetworkError(f"Notification request failed for {safe_url}: HTTP {exc.code}") from exc
+            raise NetworkError(f"Notification request failed for {safe_url}: HTTP {exc.code}") from None
         except HTTP_TRANSPORT_ERRORS as exc:
             if attempt < retries:
                 log_event(
@@ -143,11 +153,11 @@ def _post_json(
                     url=safe_url,
                     attempt=attempt,
                     retries=retries,
-                    error=_safe_transport_error(exc),
+                    error=safe_transport_error(exc),
                 )
                 sleep_with_backoff(attempt)
                 continue
-            raise NetworkError(f"Notification request failed for {safe_url}: {_safe_transport_error(exc)}") from None
+            raise NetworkError(f"Notification request failed for {safe_url}: {safe_transport_error(exc)}") from None
     return None
 
 
@@ -156,15 +166,6 @@ class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
-
-
-def _safe_transport_error(exc: BaseException) -> str:
-    """Describe a transport error without echoing text that may contain the webhook URL."""
-
-    reason = getattr(exc, "reason", None)
-    if isinstance(reason, BaseException):
-        return f"{type(exc).__name__} ({type(reason).__name__})"
-    return type(exc).__name__
 
 
 def _post_webhook(
@@ -189,7 +190,7 @@ def _post_webhook(
             _RejectRedirectHandler(),
         )
     except (OSError, ValueError) as exc:
-        raise NetworkError(f"Webhook setup failed for {safe_url}: {_safe_transport_error(exc)}") from None
+        raise NetworkError(f"Webhook setup failed for {safe_url}: {safe_transport_error(exc)}") from None
 
     for attempt in range(1, max(1, retries) + 1):
         try:
@@ -224,9 +225,9 @@ def _post_webhook(
         except (ValueError, http.client.InvalidURL) as exc:
             # A malformed URL or header value can never succeed, and its message may echo the
             # URL or the bearer token, so fail without retrying and report only the error type.
-            raise NetworkError(f"Webhook request failed for {safe_url}: {_safe_transport_error(exc)}") from None
+            raise NetworkError(f"Webhook request failed for {safe_url}: {safe_transport_error(exc)}") from None
         except HTTP_TRANSPORT_ERRORS as exc:
-            error = _safe_transport_error(exc)
+            error = safe_transport_error(exc)
             if attempt < retries:
                 log_event(
                     logger,

@@ -8,6 +8,7 @@ import io
 import ijson  # type: ignore[import-untyped]
 import json
 import logging
+import re
 import socket
 import zlib
 import urllib.error
@@ -33,12 +34,13 @@ from .utils import (
     IpTokenSortKey,
     make_ssl_context,
     LimitedReader,
+    safe_transport_error,
     sleep_with_backoff,
     stable_hash,
     sort_ip_tokens,
 )
 
-DEFAULT_USER_AGENT = "stopliga/0.1.37"
+DEFAULT_USER_AGENT = "stopliga/0.1.38"
 HAYAHORA_DNS_STATUS_HOST = "blocked.dns.hayahora.futbol"
 HAYAHORA_STATUS_JSON_URL = "https://hayahora.futbol/estado/data.json"
 # Hayahora's canonical JSON feed is historical and keeps growing over time,
@@ -74,9 +76,17 @@ class _ActiveIPs:
         if previous is None or stamp > previous:
             self.latest[ip] = stamp
 
-    def __iter__(self) -> Iterator[tuple[str, datetime]]:
-        yield from self.latest.items()
-        yield from self.invalid
+    def within_window(self, cutoff: datetime, policy: str, limit: int | None) -> tuple[list[str], list[str]]:
+        # Keys are already canonical and unique. Filter before creating any
+        # sort keys, and let list.sort release them as soon as it finishes.
+        destinations = [ip for ip, stamp in self.latest.items() if stamp >= cutoff]
+        if limit is not None and len(destinations) > limit:
+            raise InvalidFeedError(f"Validated destination count exceeds configured safety ceiling {limit}")
+        invalid = [ip for ip, stamp in self.invalid if stamp >= cutoff]
+        if invalid and policy != "ignore":
+            raise InvalidFeedError(f"Invalid IP/CIDR entry: {invalid[0]!r}")
+        destinations.sort(key=ip_token_sort_key)
+        return destinations, invalid
 
 
 @dataclass(slots=True)
@@ -111,7 +121,7 @@ class FeedRedirectHandler(urllib.request.HTTPRedirectHandler):
                 allow_private_hosts=self.allow_private_hosts,
             )
         except ConfigError as exc:
-            raise urllib.error.URLError(f"Unsafe feed redirect blocked: {exc}") from exc
+            raise NetworkError(f"Unsafe feed redirect blocked: {exc}") from None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -164,17 +174,18 @@ def parse_status_payload(raw_text: str) -> tuple[dict[str, Any], bool]:
     return parse_status_payload_value(payload)
 
 
-def _record_active_provider(providers: dict[str, tuple[str, ...]], ip: str, isp: str | None) -> None:
+def _record_active_provider(providers: dict[str, tuple[str, ...]], ip: str, isp: str | None) -> str | None:
     try:
         # Multiple ISPs commonly report the exact same canonical address.
         token = ip if ip in providers else canonicalize_ip_token(ip)
     except ValueError:
-        return
+        return None
     # Keep even unlabelled IPs for the sentinel rule, but never count an
     # unknown provider as evidence for the multi-provider threshold.
     names = providers.setdefault(token, ())
     if isp and len(names) < HAYAHORA_HERO_MIN_PROVIDER_MATCHES and isp not in names:
         providers[token] = (*names, isp)
+    return token
 
 
 def _parse_hayahora_status_payload(
@@ -210,7 +221,7 @@ def _parse_hayahora_status_payload(
 
     active_ip_count = len(providers)
     sentinel_hits = HAYAHORA_HERO_SENTINEL_IPS.intersection(providers)
-    confirmed_ips = {ip for ip, names in providers.items() if len(names) >= HAYAHORA_HERO_MIN_PROVIDER_MATCHES}
+    confirmed_ips = [ip for ip, names in providers.items() if len(names) >= HAYAHORA_HERO_MIN_PROVIDER_MATCHES]
     confirmed_ip_count = len(confirmed_ips)
     sentinel_pair_blocked = HAYAHORA_HERO_SENTINEL_IPS.issubset(sentinel_hits)
     is_blocked = confirmed_ip_count >= HAYAHORA_HERO_MIN_CONFIRMED_IPS or sentinel_pair_blocked
@@ -229,7 +240,11 @@ def _parse_hayahora_status_payload(
     if active_ip_count:
         summarized_payload["activeIpSample"] = _sample_canonical_ip_tokens(providers.keys())
     if confirmed_ip_count:
-        summarized_payload["confirmedIpSample"] = _sample_canonical_ip_tokens(confirmed_ips)
+        summarized_payload["confirmedIpSample"] = (
+            list(summarized_payload["activeIpSample"])
+            if confirmed_ip_count == active_ip_count
+            else _sample_canonical_ip_tokens(confirmed_ips)
+        )
     if sentinel_hits:
         summarized_payload["sentinelPairHitSample"] = sorted(sentinel_hits, key=ip_token_sort_key)
     return summarized_payload, is_blocked
@@ -333,32 +348,48 @@ def extract_hayahora_active_ips(
     except OverflowError as exc:
         raise InvalidFeedError("Hayahora lookback window exceeds the supported date range") from exc
     available_isps = scan.available_isps if scan is not None else {}
-    valid: dict[str, IpTokenSortKey] = {}
-    invalid: list[str] = []
     inspected = scan.inspected_entries if scan is not None else sum(isinstance(row, dict) for row in data)
     if scan is not None and scan.candidates is not None:
-        candidates: Iterable[tuple[str, datetime]] = scan.candidates
+        destinations, invalid = scan.candidates.within_window(cutoff, invalid_entry_policy, max_destinations)
     else:
-        candidates = _history_candidates(data, target_isp, available_isps)
-    for ip_value, latest_timestamp in candidates:
-        if latest_timestamp < cutoff or ip_value in valid:
-            continue
-        try:
-            token, key = canonicalize_ip_token_with_key(ip_value)
-            valid.setdefault(token, key)
-        except ValueError:
-            if invalid_entry_policy == "ignore":
-                invalid.append(ip_value)
+        valid: dict[str, IpTokenSortKey] = {}
+        invalid = []
+        for ip_value, latest_timestamp in _history_candidates(data, target_isp, available_isps):
+            if latest_timestamp < cutoff or ip_value in valid:
                 continue
-            raise InvalidFeedError(f"Invalid IP/CIDR entry: {ip_value!r}") from None
-        if max_destinations is not None and len(valid) > max_destinations:
-            raise InvalidFeedError(f"Validated destination count exceeds configured safety ceiling {max_destinations}")
+            try:
+                token, key = canonicalize_ip_token_with_key(ip_value)
+                valid.setdefault(token, key)
+            except ValueError:
+                if invalid_entry_policy == "ignore":
+                    invalid.append(ip_value)
+                    continue
+                raise InvalidFeedError(f"Invalid IP/CIDR entry: {ip_value!r}") from None
+            if max_destinations is not None and len(valid) > max_destinations:
+                raise InvalidFeedError(
+                    f"Validated destination count exceeds configured safety ceiling {max_destinations}"
+                )
+        destinations = sorted(valid, key=valid.__getitem__)
 
     if target_isp is not None and target_isp not in available_isps:
         valid_options = ", ".join(sorted(available_isps.values(), key=str.casefold))
         raise InvalidFeedError(f"Unknown Hayahora ISP {isp!r}. Valid options: {valid_options}")
 
-    return sorted(valid, key=valid.__getitem__), inspected, invalid
+    return destinations, inspected, invalid
+
+
+# Match the boundaries recognized by str.splitlines without materializing
+# every line of a large TXT response before applying the destination limit.
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _iter_lines(text: str) -> Iterator[str]:
+    start = 0
+    for boundary in _LINE_BREAK.finditer(text):
+        yield text[start : boundary.start()]
+        start = boundary.end()
+    if start < len(text):
+        yield text[start:]
 
 
 def parse_ip_list(
@@ -370,10 +401,10 @@ def parse_ip_list(
     invalid: list[str] = []
     raw_lines = 0
 
-    for line in raw_text.splitlines():
+    for line in _iter_lines(raw_text):
         raw_lines += 1
         candidate = line.partition("#")[0].strip()
-        if not candidate:
+        if not candidate or candidate in valid:
             continue
         try:
             token, key = canonicalize_ip_token_with_key(candidate)
@@ -443,7 +474,6 @@ def fetch_text(
         urllib.request.HTTPSHandler(context=context),
         FeedRedirectHandler(allow_private_hosts=allow_private_hosts),
     )
-    last_error: Exception | None = None
     safe_url = _safe_log_url(url)
 
     for attempt in range(1, max(1, retries) + 1):
@@ -476,7 +506,6 @@ def fetch_text(
                     raise InvalidFeedError("Feed is not valid UTF-8") from exc
         except urllib.error.HTTPError as exc:
             exc.close()
-            last_error = exc
             retryable_http = exc.code in {408, 429, 500, 502, 503, 504}
             if retryable_http and attempt < retries:
                 log_event(
@@ -487,13 +516,14 @@ def fetch_text(
                     attempt=attempt,
                     retries=retries,
                     status=exc.code,
-                    error=exc,
                 )
                 sleep_with_backoff(attempt)
                 continue
-            raise NetworkError(f"Unable to fetch {safe_url}: HTTP {exc.code}") from exc
+            raise NetworkError(f"Unable to fetch {safe_url}: HTTP {exc.code}") from None
+        except ValueError as exc:
+            raise NetworkError(f"Invalid feed request for {safe_url}: {safe_transport_error(exc)}") from None
         except (*HTTP_TRANSPORT_ERRORS, EOFError, zlib.error) as exc:
-            last_error = exc
+            error = safe_transport_error(exc)
             if attempt < retries:
                 log_event(
                     logger,
@@ -502,12 +532,12 @@ def fetch_text(
                     url=safe_url,
                     attempt=attempt,
                     retries=retries,
-                    error=exc,
+                    error=error,
                 )
                 sleep_with_backoff(attempt)
                 continue
-            raise NetworkError(f"Unable to fetch {safe_url}: {exc}") from exc
-    raise NetworkError(f"Unable to fetch {safe_url}: {last_error}")
+            raise NetworkError(f"Unable to fetch {safe_url}: {error}") from None
+    raise NetworkError(f"Unable to fetch {safe_url}")
 
 
 def _parse_dns_feed_host(url: str) -> str | None:
@@ -641,13 +671,16 @@ def _scan_history(
     latest_state_at: datetime | None = None
     try:
         for prefix, event, value in ijson.parse(source):
+            # Most events in a history are object keys. Only root keys
+            # need work here. Nested fields are checked with their values.
+            if event == "map_key":
+                if not prefix and (value in payload or (value == "data" and data_seen)):
+                    raise InvalidFeedError("Duplicate status feed keys are not supported")
+                continue
             if prefix == "" and event == "start_map":
                 if root_seen:
                     raise InvalidFeedError("Multiple status objects are not supported")
                 root_seen = True
-            elif prefix == "" and event == "map_key":
-                if value in payload or (value == "data" and data_seen):
-                    raise InvalidFeedError("Duplicate status feed keys are not supported")
             elif prefix in {"lastUpdate", "isBlocked", "blocked", "state"}:
                 if event not in {"string", "boolean", "null", "number"}:
                     raise InvalidFeedError("Invalid status feed metadata")
@@ -659,7 +692,7 @@ def _scan_history(
                     raise InvalidFeedError("Status feed data must be an array")
             elif prefix == "data.item" and event == "start_map":
                 entry, latest, latest_stamp, changes_seen = {}, None, None, False
-            elif prefix == "data.item" and event not in {"map_key", "end_map"}:
+            elif prefix == "data.item" and event != "end_map":
                 raise InvalidFeedError("Status feed data must contain objects")
             elif prefix in entry_keys:
                 if event not in {"string", "null"}:
@@ -675,7 +708,7 @@ def _scan_history(
                     raise InvalidFeedError("Status entry requires a single stateChanges array")
             elif prefix == "data.item.stateChanges.item" and event == "start_map":
                 change = {}
-            elif prefix == "data.item.stateChanges.item" and event not in {"map_key", "end_map"}:
+            elif prefix == "data.item.stateChanges.item" and event != "end_map":
                 raise InvalidFeedError("State changes must be objects")
             elif prefix in change_keys:
                 if event not in {"string", "boolean", "null", "number"}:
@@ -700,9 +733,12 @@ def _scan_history(
                 inspected_entries += 1
                 if inspected_entries > 100_000:
                     raise InvalidFeedError("Status feed exceeds the 100000-entry safety ceiling")
+                # A filtered scan must still recognize ISPs with no active rows.
+                if for_sync and target_isp is None and (latest is None or latest["state"] is False):
+                    continue
                 provider = entry.get("isp")
                 normalized = normalize_isp(provider)
-                if normalized is not None:
+                if normalized is not None and (target_isp is not None or not for_sync):
                     available_isps.setdefault(normalized, str(provider).strip())
                 if not keep_inactive:
                     if latest is None or latest["state"] is False:
@@ -724,10 +760,9 @@ def _scan_history(
                             if for_sync and ip is None:
                                 raise InvalidFeedError("Active status entry is missing its IP address")
                             if ip and ip.strip():
-                                if hero:
-                                    _record_active_provider(other_providers, ip, normalized)
+                                token = _record_active_provider(other_providers, ip, normalized) if hero else None
                                 if selected and candidates is not None and latest_stamp is not None:
-                                    candidates.add(ip, latest_stamp, known_valid=ip in other_providers)
+                                    candidates.add(token or ip, latest_stamp, known_valid=token is not None)
                             continue
                         if selected:
                             _truthy_state(state)
@@ -857,9 +892,12 @@ def load_status_snapshot(config: Config) -> tuple[dict[str, Any], bool]:
 def _safe_log_url(url: str) -> str:
     parsed = urlparse(url)
     redacted_netloc = parsed.hostname or ""
+    if ":" in redacted_netloc:
+        redacted_netloc = f"[{redacted_netloc}]"
     if parsed.port:
         redacted_netloc = f"{redacted_netloc}:{parsed.port}"
-    return urlunparse((parsed.scheme, redacted_netloc, parsed.path, "", "", ""))
+    path = parsed.path if url == HAYAHORA_STATUS_JSON_URL else ""
+    return urlunparse((parsed.scheme, redacted_netloc, path, "", "", ""))
 
 
 def load_feed_snapshot(config: Config) -> FeedSnapshot:

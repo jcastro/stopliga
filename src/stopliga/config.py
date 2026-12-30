@@ -6,6 +6,8 @@ import argparse
 import ipaddress
 import math
 import os
+import stat
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any, Mapping, cast, get_args
@@ -160,6 +162,8 @@ def _validate_gotify_url(url: str, *, allow_plain_http: bool) -> None:
     parsed = _validate_http_url(url, field_name="gotify_url")
     if parsed.scheme == "http" and not allow_plain_http:
         raise ConfigError("gotify_url must use https unless STOPLIGA_GOTIFY_ALLOW_PLAIN_HTTP=true")
+    if parsed.query or parsed.fragment:
+        raise ConfigError("gotify_url must not include query or fragment components")
 
 
 def _validate_ntfy_url(url: str, *, allow_plain_http: bool) -> None:
@@ -1246,6 +1250,9 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         raise ConfigError("max_response_bytes must be >= 1024")
     if not math.isfinite(config.notification_timeout) or config.notification_timeout <= 0:
         raise ConfigError("notification_timeout must be > 0")
+    for field in ("request_timeout", "notification_timeout", "interval_seconds"):
+        if getattr(config, field) > threading.TIMEOUT_MAX:
+            raise ConfigError(f"{field} exceeds the platform timeout limit")
     ActiveSchedule(config)
     if config.interval_seconds <= 0 and config.run_mode == "loop":
         raise ConfigError("loop mode requires interval_seconds > 0")
@@ -1272,6 +1279,8 @@ def validate_config(config: Config, *, validate_connection: bool) -> None:
         existing = [p.stat() for p in paths if p.exists()]
     except (OSError, RuntimeError, ValueError) as exc:
         raise ConfigError("Unable to resolve state, lock or bootstrap guard path") from exc
+    if any(not stat.S_ISREG(st.st_mode) for st in existing):
+        raise ConfigError("state_file, lock_file and bootstrap_guard_file must point to regular files")
     if len(resolved) != 3 or len({(st.st_dev, st.st_ino) for st in existing}) != len(existing):
         raise ConfigError("state_file, lock_file and bootstrap_guard_file must be different paths")
     if config.invalid_entry_policy not in {"fail", "ignore"}:

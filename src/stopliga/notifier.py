@@ -24,7 +24,7 @@ from .utils import (
     sleep_with_backoff,
 )
 
-DEFAULT_USER_AGENT = "stopliga/0.1.37"
+DEFAULT_USER_AGENT = "stopliga/0.1.38"
 
 
 def _safe_notification_url(url: str, *, redact_path: bool = False) -> str:

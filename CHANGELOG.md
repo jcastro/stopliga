@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.38 — 2026-12-30
 
-- Reduce repeated address parsing and sorting in large Hayahora feeds, TXT lists and router updates. Merge adjacent IPv4 ranges in Omada without expanding existing networks. Reduce healthcheck startup overhead.
-- Check linked UniFi list IDs, keep route identity tied to the last verified site after a failed fetch and preserve the UniFi bootstrap guard when using another router.
-- Reject inconsistent Omada policies, group data and inventory counts before using them. Recheck group contents and references before cleanup. Reject incomplete OPNsense alias names while allowing rules without descriptions.
-- Reject unusable runtime paths, excessive waits and Gotify base URLs with a query or fragment. Keep custom feed and notification paths and Omada error bodies out of retry diagnostics.
+- Reduce processing time and peak memory for large Hayahora histories and TXT lists. Reuse validated addresses and avoid keeping a second copy of every TXT line.
+- Speed up UniFi checks when routes are unchanged. Verify the identity of linked lists and keep the last verified route ID tied to its original site and route name if a feed download fails.
+- Preserve the UniFi bootstrap guard when switching to Omada or OPNsense. Validate state, lock and guard paths and reject unsupported timeout values at startup.
+- Merge Omada IPv4 ranges more efficiently. Reject incomplete inventories and malformed groups, verify route IDs after writes and recheck group contents and references before cleanup. Skip groups that were renamed, changed or claimed by another route.
+- Reject incomplete OPNsense alias search results while allowing unrelated rules without descriptions.
+- Reduce healthcheck startup overhead and keep private URL paths and Omada error bodies out of transport diagnostics. If you use Gotify, set its base URL without a query string or fragment. StopLiga appends `/message` automatically.
 
 ## 0.1.37 — 2026-12-25
 
